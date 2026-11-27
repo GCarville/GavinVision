@@ -1,0 +1,1481 @@
+import { LightningElement, api, track } from 'lwc';
+import { ShowToastEvent } from 'lightning/platformShowToastEvent';
+import USER_ID from '@salesforce/user/Id';
+import {
+    buildCsvString,
+    coerceValueForFieldType,
+    copyTextToClipboard,
+    downloadTextFile,
+    isValidSalesforceId
+} from 'c/orgCockpitService';
+import { updateSoqlAutocomplete } from './soqlAutocomplete';
+import { makeSuggestion } from './soqlSuggestions';
+import { extractFromObject, maskQuotedStrings, readSoqlProjection, replaceFieldsAll } from './soqlSyntax';
+import { buildQueryGrid, filterQueryRows, flattenRecordWithSubqueries } from './queryResults';
+
+const HISTORY_STORAGE_KEY = 'orgcockpit_soql_history_v2';
+const SAVED_QUERIES_STORAGE_KEY = 'orgcockpit_saved_queries_v2';
+
+export default class SfSoqlWorkspace extends LightningElement {
+    @api bridgeReady = false;
+    @api readOnlyMode = false;
+    @api isProduction = false;
+    @api allObjectsList = [];
+    @api orgInfo = {};
+    @api restRequestFn;
+    @api getObjectDescribeFn;
+    @api confirmWriteFn;
+
+    @track queryTabs = [
+        {
+            id: 'qtab_1',
+            customTitle: '',
+            queryText:
+                'SELECT Id, Name, CreatedDate, LastModifiedDate FROM Account ORDER BY LastModifiedDate DESC LIMIT 50',
+            includeDeletedRecords: false,
+            useToolingApi: false,
+            isSoslMode: false,
+            autoFetchAll: false,
+            queryColumns: [],
+            queryRows: [],
+            queryTotalSize: 0,
+            queryDurationMs: 0,
+            nextRecordsUrl: '',
+            queryError: '',
+            queryPlans: []
+        }
+    ];
+    @track activeQueryTabId = 'qtab_1';
+    _queryTabSeq = 1;
+
+    @track queryText =
+        'SELECT Id, Name, CreatedDate, LastModifiedDate FROM Account ORDER BY LastModifiedDate DESC LIMIT 50';
+    @track includeDeletedRecords = false;
+    @track useToolingApi = false;
+    @track isSoslMode = false;
+    @track autoFetchAll = false;
+
+    @track queryError = '';
+    @track queryColumns = [];
+    @track queryRows = [];
+    @track queryTotalSize = 0;
+    @track queryDurationMs = 0;
+    @track nextRecordsUrl = '';
+    @track queryPlans = [];
+
+    @track cursorPosition = 0;
+    @track cursorEnd = 0;
+    @track detectedFromObject = 'Account';
+    @track autocompleteContextTitle = 'SELECT Fields';
+    @track autocompleteToken = '';
+    @track autocompleteSuggestions = [];
+    _autocompleteSeq = 0;
+
+    @track queryRowFilter = '';
+    @track querySortColumn = '';
+    @track querySortAsc = true;
+    @track showColumnFilters = false;
+    @track columnFilters = {};
+    @track gridInlineEditMode = false;
+    @track dirtyGridEdits = {};
+    @track isSavingGridEdits = false;
+
+    @track activeSubqueryTitle = '';
+    @track activeSubqueryCols = [];
+    @track activeSubqueryRows = [];
+
+    @track queryHistory = [];
+    @track savedQueries = [];
+    @track saveQueryLabelInput = '';
+
+    _filteredExportCache = null;
+    _filteredGridCache = null;
+
+    connectedCallback() {
+        this.loadQueryHistory();
+        this.loadSavedQueries();
+        this.notifyQueriesUpdated();
+    }
+
+    @api
+    openQuery(soqlString, { autoExecute = false } = {}) {
+        if (!soqlString) return;
+        this.openQueryInNewOrActiveTab(soqlString);
+        if (autoExecute && this.bridgeReady) {
+            this.handleExecuteQuery();
+        }
+    }
+
+    @api
+    refreshAutocomplete() {
+        return this.runSoqlAutocomplete(this.queryText, this.queryText.length);
+    }
+
+    @api
+    getWorkspaceSnapshot() {
+        this.syncCurrentQueryTabState();
+        return {
+            activeQueryTabId: this.activeQueryTabId,
+            queryTabs: this.queryTabs.map((t) => ({
+                id: t.id,
+                customTitle: t.customTitle || '',
+                queryText: t.queryText || '',
+                includeDeletedRecords: Boolean(t.includeDeletedRecords),
+                useToolingApi: Boolean(t.useToolingApi),
+                isSoslMode: Boolean(t.isSoslMode),
+                autoFetchAll: Boolean(t.autoFetchAll)
+            })),
+            queryRowFilter: this.queryRowFilter || '',
+            querySortColumn: this.querySortColumn || '',
+            querySortAsc: this.querySortAsc !== false,
+            showColumnFilters: Boolean(this.showColumnFilters)
+        };
+    }
+
+    @api
+    restoreWorkspaceSnapshot(snapshot) {
+        if (!snapshot || typeof snapshot !== 'object') return;
+        if (Array.isArray(snapshot.queryTabs) && snapshot.queryTabs.length > 0) {
+            let maxSeq = this._queryTabSeq;
+            const restoredTabs = snapshot.queryTabs
+                .filter((t) => t && typeof t === 'object')
+                .map((t, idx) => {
+                    const id = typeof t.id === 'string' && t.id ? t.id : `qtab_${idx + 1}`;
+                    const match = /^qtab_(\d+)$/.exec(id);
+                    if (match) {
+                        maxSeq = Math.max(maxSeq, Number(match[1]));
+                    }
+                    return {
+                        id,
+                        customTitle: typeof t.customTitle === 'string' ? t.customTitle : '',
+                        queryText: typeof t.queryText === 'string' ? t.queryText : '',
+                        includeDeletedRecords: Boolean(t.includeDeletedRecords),
+                        useToolingApi: Boolean(t.useToolingApi),
+                        isSoslMode: Boolean(t.isSoslMode),
+                        autoFetchAll: Boolean(t.autoFetchAll),
+                        queryColumns: [],
+                        queryRows: [],
+                        queryTotalSize: 0,
+                        queryDurationMs: 0,
+                        nextRecordsUrl: '',
+                        queryError: '',
+                        queryPlans: []
+                    };
+                });
+            if (restoredTabs.length > 0) {
+                this._queryTabSeq = Math.max(maxSeq, restoredTabs.length);
+                this.queryTabs = restoredTabs;
+                const targetId = restoredTabs.some((t) => t.id === snapshot.activeQueryTabId)
+                    ? snapshot.activeQueryTabId
+                    : restoredTabs[0].id;
+                this.loadQueryTabState(targetId);
+            }
+        }
+        if (typeof snapshot.queryRowFilter === 'string') {
+            this.queryRowFilter = snapshot.queryRowFilter;
+        }
+        if (typeof snapshot.querySortColumn === 'string') {
+            this.querySortColumn = snapshot.querySortColumn;
+        }
+        if (typeof snapshot.querySortAsc === 'boolean') {
+            this.querySortAsc = snapshot.querySortAsc;
+        }
+        if (typeof snapshot.showColumnFilters === 'boolean') {
+            this.showColumnFilters = snapshot.showColumnFilters;
+        }
+        this.syncSoqlTextareaDom();
+    }
+
+    notifyQueriesUpdated() {
+        this.dispatchEvent(
+            new CustomEvent('queriesupdated', {
+                detail: {
+                    savedQueries: this.savedQueries,
+                    queryHistory: this.queryHistory
+                }
+            })
+        );
+    }
+
+    // --- Multi-Query Tabs Management ---
+
+    get computedQueryTabs() {
+        return this.queryTabs.map((t, idx) => {
+            const isActive = t.id === this.activeQueryTabId;
+            const currentQuery = isActive ? this.queryText : t.queryText;
+            const rowCount = isActive ? this.queryRows.length : t.queryRows ? t.queryRows.length : 0;
+            const fromObj = extractFromObject(currentQuery);
+            const baseTitle = t.customTitle || (fromObj ? `${fromObj}` : `Query ${idx + 1}`);
+            return {
+                ...t,
+                displayTitle: rowCount > 0 ? `${baseTitle} (${rowCount})` : baseTitle,
+                tabClass: `query-tab-item ${isActive ? 'active' : ''}`
+            };
+        });
+    }
+
+    get canCloseQueryTab() {
+        return this.queryTabs.length > 1;
+    }
+
+    get isRunningQuery() {
+        return Boolean(this.queryTabs.find((tab) => tab.id === this.activeQueryTabId)?.isRunning);
+    }
+
+    get canStopBatchFetch() {
+        const tab = this.queryTabs.find((item) => item.id === this.activeQueryTabId);
+        return Boolean(tab?.isFetchingAll && !tab.stopRequested);
+    }
+
+    updateQueryTab(tabId, changes) {
+        this.queryTabs = this.queryTabs.map((tab) => (tab.id === tabId ? { ...tab, ...changes } : tab));
+    }
+
+    showQueryTabResults(tab) {
+        this.queryColumns = tab.queryColumns;
+        this.queryRows = tab.queryRows;
+        this.queryTotalSize = tab.queryTotalSize;
+        this.queryDurationMs = tab.queryDurationMs;
+        this.nextRecordsUrl = tab.nextRecordsUrl;
+        this.queryError = tab.queryError;
+        this.queryPlans = tab.queryPlans;
+    }
+
+    updateQueryTabResults(tabId, changes) {
+        this.updateQueryTab(tabId, changes);
+        if (tabId === this.activeQueryTabId) {
+            Object.assign(this, changes);
+        }
+    }
+
+    syncCurrentQueryTabState() {
+        this.updateQueryTab(this.activeQueryTabId, {
+            queryText: this.queryText,
+            includeDeletedRecords: this.includeDeletedRecords,
+            useToolingApi: this.useToolingApi,
+            isSoslMode: this.isSoslMode,
+            autoFetchAll: this.autoFetchAll,
+            queryColumns: this.queryColumns,
+            queryRows: this.queryRows,
+            queryTotalSize: this.queryTotalSize,
+            queryDurationMs: this.queryDurationMs,
+            nextRecordsUrl: this.nextRecordsUrl,
+            queryError: this.queryError,
+            queryPlans: this.queryPlans
+        });
+    }
+
+    loadQueryTabState(tabId) {
+        const target = this.queryTabs.find((t) => t.id === tabId);
+        if (!target) return;
+        this.activeQueryTabId = target.id;
+        this.queryText = target.queryText || '';
+        this.includeDeletedRecords = Boolean(target.includeDeletedRecords);
+        this.useToolingApi = Boolean(target.useToolingApi);
+        this.isSoslMode = Boolean(target.isSoslMode);
+        this.autoFetchAll = Boolean(target.autoFetchAll);
+        this.showQueryTabResults(target);
+        this.queryRowFilter = '';
+        this.columnFilters = {};
+        this.dirtyGridEdits = {};
+        this.syncSoqlTextareaDom();
+        this.runSoqlAutocomplete(this.queryText, this.queryText.length);
+    }
+
+    handleSwitchQueryTab(event) {
+        const tabId = event.currentTarget.dataset.tabid;
+        if (!tabId || tabId === this.activeQueryTabId) return;
+        this.syncCurrentQueryTabState();
+        this.loadQueryTabState(tabId);
+    }
+
+    handleAddQueryTab() {
+        this.openQueryInNewOrActiveTab('SELECT Id, Name, CreatedDate FROM Account LIMIT 50');
+    }
+
+    handleCloseQueryTab(event) {
+        event.stopPropagation();
+        const tabId = event.currentTarget.dataset.tabid;
+        if (this.queryTabs.length <= 1) return;
+        const remaining = this.queryTabs.filter((t) => t.id !== tabId);
+        this.queryTabs = remaining;
+        if (this.activeQueryTabId === tabId) {
+            this.loadQueryTabState(remaining[remaining.length - 1].id);
+        }
+    }
+
+    openQueryInNewOrActiveTab(soqlString) {
+        this.syncCurrentQueryTabState();
+        const newId = 'qtab_' + ++this._queryTabSeq;
+        const newTab = {
+            id: newId,
+            customTitle: '',
+            queryText: soqlString,
+            includeDeletedRecords: false,
+            useToolingApi: false,
+            isSoslMode: false,
+            autoFetchAll: false,
+            queryColumns: [],
+            queryRows: [],
+            queryTotalSize: 0,
+            queryDurationMs: 0,
+            nextRecordsUrl: '',
+            queryError: '',
+            queryPlans: []
+        };
+        this.queryTabs = [...this.queryTabs, newTab];
+        this.loadQueryTabState(newId);
+    }
+
+    // --- Context-Aware SOQL Autocomplete Engine ---
+
+    get detectedQueryObjectLabel() {
+        return this.detectedFromObject || '(None)';
+    }
+
+    get hasAutocompleteSuggestions() {
+        return this.autocompleteSuggestions.length > 0;
+    }
+
+    handleSoqlEditorInput(event) {
+        this.queryText = event.target.value;
+        this.cursorPosition = event.target.selectionStart || 0;
+        this.cursorEnd = event.target.selectionEnd !== undefined ? event.target.selectionEnd : this.cursorPosition;
+        this.runSoqlAutocomplete(this.queryText, this.cursorPosition, this.cursorEnd);
+    }
+
+    handleSoqlEditorCursorMove(event) {
+        this.cursorPosition = event.target.selectionStart || 0;
+        this.cursorEnd = event.target.selectionEnd !== undefined ? event.target.selectionEnd : this.cursorPosition;
+        this.runSoqlAutocomplete(this.queryText, this.cursorPosition, this.cursorEnd);
+    }
+
+    handleSoqlEditorKeyUp(event) {
+        if (
+            ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'].includes(event.key)
+        ) {
+            this.cursorPosition = event.target.selectionStart || 0;
+            this.cursorEnd = event.target.selectionEnd !== undefined ? event.target.selectionEnd : this.cursorPosition;
+            this.runSoqlAutocomplete(this.queryText, this.cursorPosition, this.cursorEnd);
+        }
+    }
+
+    handleSoqlEditorKeyDown(event) {
+        if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+            event.preventDefault();
+            this.handleExecuteQuery();
+            return;
+        }
+        if (event.ctrlKey && event.code === 'Space') {
+            event.preventDefault();
+            this.cursorPosition = event.target.selectionStart || 0;
+            this.cursorEnd = event.target.selectionEnd !== undefined ? event.target.selectionEnd : this.cursorPosition;
+            this.runSoqlAutocomplete(this.queryText, this.cursorPosition, this.cursorEnd);
+            return;
+        }
+        if (event.key === 'Tab' && !event.shiftKey && this.autocompleteSuggestions.length > 0) {
+            const top = this.autocompleteSuggestions[0];
+            if (this.autocompleteToken || top.kind === 'value' || top.kind === 'operator') {
+                event.preventDefault();
+                this.cursorPosition = event.target.selectionStart || 0;
+                this.cursorEnd =
+                    event.target.selectionEnd !== undefined ? event.target.selectionEnd : this.cursorPosition;
+                this.applyAutocompleteSuggestion(top);
+            }
+        }
+    }
+
+    handleSuggestionMouseDown(event) {
+        event.preventDefault();
+    }
+
+    runSoqlAutocomplete(soql, cursorPos, cursorEnd = cursorPos) {
+        if (typeof this.getObjectDescribeFn !== 'function') {
+            return Promise.resolve();
+        }
+        const seq = ++this._autocompleteSeq;
+        return updateSoqlAutocomplete(soql, cursorPos, cursorEnd, {
+            allObjectsList: this.allObjectsList || [],
+            currentUser: { id: (this.orgInfo && this.orgInfo.userId) || USER_ID, username: this.orgInfo?.username },
+            getObjectDescribe: (name) => this.getObjectDescribeFn(name, { useToolingApi: this.useToolingApi }),
+            isCurrent: () => seq === this._autocompleteSeq,
+            updateState: (changes) => Object.assign(this, changes)
+        });
+    }
+
+    handleInsertAutocompleteSuggestion(event) {
+        const sugKey = event.currentTarget.dataset.key;
+        const sug = this.autocompleteSuggestions.find((s) => s.key === sugKey);
+        if (sug) {
+            this.applyAutocompleteSuggestion(sug);
+            return;
+        }
+        const fallbackToken = event.currentTarget.dataset.token;
+        if (fallbackToken) {
+            this.applyAutocompleteSuggestion(
+                makeSuggestion({
+                    key: 'fallback',
+                    displayText: fallbackToken,
+                    insertValue: fallbackToken,
+                    badge: '',
+                    tooltip: '',
+                    replaceStart: this.cursorPosition,
+                    replaceEnd: this.cursorEnd
+                })
+            );
+        }
+    }
+
+    applyAutocompleteSuggestion(sug) {
+        const soql = this.queryText || '';
+        const textarea = this.template.querySelector('.soql-editor');
+        const liveStart =
+            textarea && typeof textarea.selectionStart === 'number' ? textarea.selectionStart : this.cursorPosition;
+        const liveEnd = textarea && typeof textarea.selectionEnd === 'number' ? textarea.selectionEnd : this.cursorEnd;
+
+        let start = typeof sug.replaceStart === 'number' ? sug.replaceStart : liveStart;
+        let end = typeof sug.replaceEnd === 'number' ? sug.replaceEnd : liveEnd;
+        start = Math.max(0, Math.min(start, soql.length));
+        end = Math.max(start, Math.min(end, soql.length));
+
+        const before = soql.slice(0, start);
+        const after = soql.slice(end);
+        const insertText = sug.insertValue;
+        let prefix = '';
+        let suffix = '';
+
+        if (sug.isSelectField) {
+            const beforeTrimEnd = before.trimEnd();
+            const endsWithSelectOrComma =
+                /(?:^|[\s(])SELECT$/i.test(beforeTrimEnd) || beforeTrimEnd.endsWith(',') || beforeTrimEnd.endsWith('(');
+            if (beforeTrimEnd.length > 0 && !endsWithSelectOrComma) {
+                prefix = ', ';
+            } else if (before.length > 0 && !/[\s(]$/.test(before)) {
+                prefix = ' ';
+            }
+
+            const afterTrimStart = after.trimStart();
+            const startsWithKeywordOrDelim =
+                afterTrimStart.length === 0 ||
+                afterTrimStart.startsWith(',') ||
+                afterTrimStart.startsWith(')') ||
+                /^FROM\b/i.test(afterTrimStart);
+            if (!startsWithKeywordOrDelim) {
+                suffix = ', ';
+            } else if (/^FROM\b/i.test(after)) {
+                suffix = ' ';
+            }
+        } else if (sug.listNeedsComma) {
+            prefix = ', ';
+        } else if (before.length > 0 && /[a-zA-Z0-9_']$/.test(before) && /^[a-zA-Z0-9_=!<>']/.test(insertText)) {
+            prefix = ' ';
+        }
+
+        const insertedBlock = prefix + insertText + suffix;
+        const newQuery = before + insertedBlock + after;
+        const newCursor =
+            typeof sug.cursorOffset === 'number'
+                ? before.length + prefix.length + sug.cursorOffset
+                : before.length + prefix.length + insertText.length;
+
+        this.queryText = newQuery;
+        this.cursorPosition = newCursor;
+        this.cursorEnd = newCursor;
+        this.syncSoqlTextareaDom(newCursor);
+        this.runSoqlAutocomplete(this.queryText, newCursor, newCursor);
+    }
+
+    syncSoqlTextareaDom(targetCursorPos) {
+        const textarea = this.template.querySelector('.soql-editor');
+        if (textarea) {
+            textarea.value = this.queryText;
+            if (typeof targetCursorPos === 'number') {
+                textarea.focus();
+                textarea.setSelectionRange(targetCursorPos, targetCursorPos);
+            }
+        }
+    }
+
+    // --- Macros: FIELDS(ALL), Custom Fields, Format SOQL ---
+
+    async handleExpandFieldsAllMacro() {
+        const { activeQueryTabId, queryText, useToolingApi } = this;
+        const projection = readSoqlProjection(queryText);
+        const objectName = projection?.objectName || this.detectedFromObject || 'Account';
+        try {
+            const fields = await this.getFieldsAllExpansion(objectName, useToolingApi);
+            if (activeQueryTabId !== this.activeQueryTabId || queryText !== this.queryText) return;
+
+            if (projection?.fieldsAll.length) {
+                this.queryText = replaceFieldsAll(queryText, projection, fields);
+            } else if (projection) {
+                this.queryText =
+                    queryText.slice(0, projection.start) + fields.join(', ') + ' ' + queryText.slice(projection.end);
+            } else {
+                this.queryText = `SELECT ${fields.join(', ')} FROM ${objectName} LIMIT 50`;
+            }
+            this.syncSoqlTextareaDom();
+        } catch (err) {
+            if (activeQueryTabId === this.activeQueryTabId && queryText === this.queryText) {
+                const message = `${err.message || err} Use a bounded query or select fields explicitly.`;
+                this.showToast('FIELDS(ALL) Expansion Failed', message, 'warning');
+            }
+        }
+    }
+
+    async handleInsertAllCustomFieldsMacro() {
+        if (typeof this.getObjectDescribeFn !== 'function') return;
+        const obj = extractFromObject(this.queryText) || this.detectedFromObject || 'Account';
+        try {
+            const desc = await this.getObjectDescribeFn(obj, { useToolingApi: this.useToolingApi });
+            if (!desc || !desc.fields) return;
+            const customFields = desc.fields
+                .filter((f) => f.custom && f.type !== 'address' && f.type !== 'location' && f.type !== 'base64')
+                .slice(0, 130)
+                .map((f) => f.name);
+            const list = ['Id', ...(desc.fields.some((f) => f.name === 'Name') ? ['Name'] : []), ...customFields];
+            this.replaceSelectClauseWithFields(list, obj);
+        } catch (err) {
+            this.showToast('Describe Error', err.message || String(err), 'warning');
+        }
+    }
+
+    replaceSelectClauseWithFields(fieldList, fallbackObj) {
+        const match = this.queryText.match(/^\s*SELECT\s+([\s\S]+?)\s+FROM\s+([\s\S]+)$/i);
+        if (match) {
+            this.queryText = `SELECT ${fieldList.join(', ')} FROM ${match[2]}`;
+        } else {
+            this.queryText = `SELECT ${fieldList.join(', ')} FROM ${fallbackObj} LIMIT 50`;
+        }
+        this.syncSoqlTextareaDom();
+    }
+
+    handleFormatSoql() {
+        const raw = (this.queryText || '').trim();
+        if (!raw) return;
+        const literals = [];
+        const tokenized = raw.replace(/'(?:\\.|[^'\\])*'/g, (m) => {
+            const idx = literals.length;
+            literals.push(m);
+            return `__SOQL_LIT_${idx}__`;
+        });
+        let formatted = tokenized
+            .replace(/\s+/g, ' ')
+            .replace(/\s+\bFROM\b/gi, '\nFROM')
+            .replace(/\s+\bWHERE\b/gi, '\nWHERE')
+            .replace(/\s+\bGROUP BY\b/gi, '\nGROUP BY')
+            .replace(/\s+\bHAVING\b/gi, '\nHAVING')
+            .replace(/\s+\bORDER BY\b/gi, '\nORDER BY')
+            .replace(/\s+\bLIMIT\b/gi, '\nLIMIT')
+            .replace(/\s+\bOFFSET\b/gi, '\nOFFSET');
+        formatted = formatted.replace(/__SOQL_LIT_(\d+)__/g, (_, i) => literals[Number(i)]);
+        this.queryText = formatted;
+        this.syncSoqlTextareaDom();
+        this.runSoqlAutocomplete(this.queryText, this.cursorPosition, this.cursorEnd);
+    }
+
+    // --- Query Execution & Query Plan ---
+
+    get chipQueryAllClass() {
+        return `filter-chip ${this.includeDeletedRecords ? 'active' : ''}`;
+    }
+
+    get chipToolingQueryClass() {
+        return `filter-chip ${this.useToolingApi ? 'active' : ''}`;
+    }
+
+    get chipSoslModeClass() {
+        return `filter-chip ${this.isSoslMode ? 'active' : ''}`;
+    }
+
+    get chipAutoFetchAllClass() {
+        return `filter-chip ${this.autoFetchAll ? 'active' : ''}`;
+    }
+
+    get chipGridEditModeClass() {
+        return `filter-chip ${!this.readOnlyMode && this.gridInlineEditMode ? 'active' : ''}`;
+    }
+
+    get chipColumnFiltersClass() {
+        return `filter-chip ${this.showColumnFilters ? 'active' : ''}`;
+    }
+
+    get gridInlineEditLabel() {
+        if (this.readOnlyMode) return 'Grid Inline Edit: Locked';
+        return this.gridInlineEditMode ? 'Grid Inline Edit: ON' : 'Grid Inline Edit: OFF';
+    }
+
+    get deleteBtnTitle() {
+        return this.readOnlyMode ? 'Locked while Read-Only Safe Mode is active' : 'Delete this record via REST DELETE';
+    }
+
+    get isSaveGridDisabled() {
+        return this.isSavingGridEdits || this.readOnlyMode;
+    }
+
+    get showSafeModeGridWarning() {
+        return this.readOnlyMode && (this.gridInlineEditMode || this.hasDirtyGridEdits);
+    }
+
+    handleToggleQueryAll() {
+        this.includeDeletedRecords = !this.includeDeletedRecords;
+    }
+
+    handleToggleToolingQuery() {
+        this.useToolingApi = !this.useToolingApi;
+    }
+
+    handleToggleAutoFetchAll() {
+        this.autoFetchAll = !this.autoFetchAll;
+    }
+
+    handleToggleGridInlineEdit() {
+        if (this.readOnlyMode) {
+            this.showToast('Safe Mode Active', 'Unlock Read-Only Safe Mode in the header to edit rows.', 'warning');
+            return;
+        }
+        this.gridInlineEditMode = !this.gridInlineEditMode;
+    }
+
+    handleToggleColumnFilters() {
+        this.showColumnFilters = !this.showColumnFilters;
+    }
+
+    handleToggleSoslMode() {
+        this.isSoslMode = !this.isSoslMode;
+        if (this.isSoslMode && !this.queryText.trim().toUpperCase().startsWith('FIND')) {
+            this.queryText = 'FIND {Test} IN ALL FIELDS RETURNING Account(Id, Name), Contact(Id, Name, Email)';
+            this.syncSoqlTextareaDom();
+        }
+    }
+
+    handleStopBatchFetch() {
+        if (this.canStopBatchFetch) {
+            this.updateQueryTab(this.activeQueryTabId, { stopRequested: true });
+        }
+    }
+
+    async getFieldsAllExpansion(objectName, useToolingApi) {
+        if (typeof this.getObjectDescribeFn !== 'function') {
+            throw new Error('Describe service is unavailable.');
+        }
+        const desc = await this.getObjectDescribeFn(objectName, { useToolingApi, allowUiFallback: false });
+        if (!desc?.fields?.length || desc.fields.some((field) => !field.name)) {
+            throw new Error(`Salesforce did not return a complete field list for ${objectName}.`);
+        }
+        return desc.fields.map((field) => field.name);
+    }
+
+    async requestSoql(endpoint, query, tabId, useToolingApi) {
+        try {
+            return { response: await this.restRequestFn(endpoint + encodeURIComponent(query)), query };
+        } catch (err) {
+            if (!/SOQL FIELDS function must have a LIMIT of at most 200/i.test(err.message)) throw err;
+            const projection = readSoqlProjection(query);
+            if (!projection?.fieldsAll.length) throw err;
+            if (!this.queryTabs.some((tab) => tab.id === tabId)) return null;
+
+            try {
+                const fields = await this.getFieldsAllExpansion(projection.objectName, useToolingApi);
+                const expanded = replaceFieldsAll(query, projection, fields);
+                if (!this.queryTabs.some((tab) => tab.id === tabId)) return null;
+                return { response: await this.restRequestFn(endpoint + encodeURIComponent(expanded)), query: expanded };
+            } catch (expansionError) {
+                throw new Error(
+                    `Could not run the full FIELDS(ALL) expansion. Bound the query or select fields explicitly. Salesforce detail: ${expansionError.message || expansionError}`
+                );
+            }
+        }
+    }
+
+    async handleExecuteQuery() {
+        if (typeof this.restRequestFn !== 'function') return;
+        const {
+            activeQueryTabId: tabId,
+            queryText,
+            isSoslMode,
+            useToolingApi,
+            includeDeletedRecords,
+            autoFetchAll
+        } = this;
+        const rawInput = (queryText || '').trim();
+        if (!rawInput || this.isRunningQuery) return;
+        this.syncCurrentQueryTabState();
+        const isFind = isSoslMode || /^FIND\b/i.test(rawInput);
+        this.updateQueryTab(tabId, { isRunning: true, isFetchingAll: autoFetchAll && !isFind, stopRequested: false });
+        this.updateQueryTabResults(tabId, { queryError: '', nextRecordsUrl: '' });
+        this.queryRowFilter = '';
+        this.columnFilters = {};
+        this.dirtyGridEdits = {};
+        this.activeSubqueryTitle = '';
+        this.activeSubqueryRows = [];
+
+        try {
+            let result;
+            if (isFind) {
+                result = {
+                    response: await this.restRequestFn(`/search/?q=${encodeURIComponent(rawInput)}`),
+                    query: rawInput
+                };
+            } else if (useToolingApi) {
+                result = await this.requestSoql('/tooling/query/?q=', rawInput, tabId, useToolingApi);
+            } else {
+                const endpoint = includeDeletedRecords ? '/queryAll/?q=' : '/query/?q=';
+                result = await this.requestSoql(endpoint, rawInput, tabId, useToolingApi);
+            }
+            if (!result || !this.queryTabs.some((tab) => tab.id === tabId)) return;
+
+            const { response, query } = result;
+            const body = response?.body || {};
+            const records = isFind
+                ? Array.isArray(body.searchRecords)
+                    ? body.searchRecords
+                    : Array.isArray(body)
+                      ? body
+                      : []
+                : body.records || [];
+            const resultObjectName = extractFromObject(maskQuotedStrings(query)) || 'Account';
+            const grid = buildQueryGrid(records, { query, resultObjectName, isFind });
+
+            this.saveQueryToHistory(rawInput);
+            this.updateQueryTab(tabId, { resultObjectName });
+            this.updateQueryTabResults(tabId, {
+                ...grid,
+                queryTotalSize: isFind ? records.length : (body.totalSize ?? records.length),
+                queryDurationMs: response?.durationMs || 0,
+                nextRecordsUrl: isFind ? '' : body.nextRecordsUrl || ''
+            });
+            if (autoFetchAll && !isFind) {
+                await this.fetchRemainingBatches(tabId);
+            }
+        } catch (err) {
+            this.updateQueryTabResults(tabId, { queryError: err.message || String(err) });
+        } finally {
+            this.updateQueryTab(tabId, { isRunning: false, isFetchingAll: false });
+        }
+    }
+
+    handleLoadNextBatch() {
+        return this.loadQueryPages(false);
+    }
+
+    handleFetchAllRemainingBatches() {
+        return this.loadQueryPages(true);
+    }
+
+    async loadQueryPages(fetchAll) {
+        if (!this.nextRecordsUrl || this.isRunningQuery || typeof this.restRequestFn !== 'function') return;
+        const tabId = this.activeQueryTabId;
+        this.syncCurrentQueryTabState();
+        this.updateQueryTab(tabId, { isRunning: true, isFetchingAll: fetchAll, stopRequested: false });
+        this.updateQueryTabResults(tabId, { queryError: '' });
+        try {
+            if (fetchAll) {
+                await this.fetchRemainingBatches(tabId);
+            } else {
+                await this.fetchQueryPage(tabId, this.nextRecordsUrl);
+            }
+        } catch (err) {
+            this.updateQueryTabResults(tabId, { queryError: err.message || String(err) });
+        } finally {
+            this.updateQueryTab(tabId, { isRunning: false, isFetchingAll: false });
+        }
+    }
+
+    async fetchRemainingBatches(tabId) {
+        const MAX_ROWS_CAP = 25000;
+        let tab = this.queryTabs.find((item) => item.id === tabId);
+        while (tab?.nextRecordsUrl && !tab.stopRequested && tab.queryRows.length < MAX_ROWS_CAP) {
+            // eslint-disable-next-line no-await-in-loop
+            await this.fetchQueryPage(tabId, tab.nextRecordsUrl);
+            tab = this.queryTabs.find((item) => item.id === tabId);
+        }
+    }
+
+    async fetchQueryPage(tabId, cursor) {
+        const response = await this.restRequestFn(cursor);
+        if (tabId === this.activeQueryTabId) this.syncCurrentQueryTabState();
+        const tab = this.queryTabs.find((item) => item.id === tabId);
+        if (!tab) return;
+
+        const body = response?.body || {};
+        const grid = buildQueryGrid(body.records || [], tab);
+        this.updateQueryTabResults(tabId, { ...grid, nextRecordsUrl: body.nextRecordsUrl || '' });
+    }
+
+    async handleRunQueryPlan() {
+        if (typeof this.restRequestFn !== 'function') return;
+        const { activeQueryTabId: tabId, queryText } = this;
+        const rawQuery = (queryText || '').trim();
+        if (!rawQuery || this.isRunningQuery) return;
+        this.syncCurrentQueryTabState();
+        this.updateQueryTab(tabId, { isRunning: true });
+        this.updateQueryTabResults(tabId, { queryError: '' });
+        try {
+            const result = await this.requestSoql('/query/?explain=', rawQuery, tabId, false);
+            if (!result || !this.queryTabs.some((tab) => tab.id === tabId)) return;
+            const plans = result.response?.body?.plans || [];
+            const queryPlans = plans.map((p, idx) => {
+                const cost = typeof p.relativeCost === 'number' ? p.relativeCost : 0;
+                const notes = (p.notes || []).map((n) => n.description).join(' | ');
+                return {
+                    key: 'plan_' + idx,
+                    leadingOperationType: p.leadingOperationType || 'Unknown',
+                    opBadgeClass: p.leadingOperationType === 'TableScan' ? 'type-badge warn' : 'type-badge good',
+                    sobjectType: p.sobjectType || '',
+                    cardinality: p.cardinality !== undefined ? p.cardinality : 0,
+                    sobjectCardinality: p.sobjectCardinality !== undefined ? p.sobjectCardinality : 0,
+                    relativeCostFormatted: cost.toFixed(3),
+                    costBadgeClass: cost > 1.0 ? 'type-badge warn' : 'type-badge good',
+                    fieldsFormatted: (p.fields || []).join(', ') || '(None)',
+                    notesFormatted: notes || 'Standard optimizer path'
+                };
+            });
+            this.updateQueryTabResults(tabId, { queryPlans });
+        } catch (err) {
+            this.updateQueryTabResults(tabId, { queryError: 'Query Plan Error: ' + (err.message || String(err)) });
+        } finally {
+            this.updateQueryTab(tabId, { isRunning: false });
+        }
+    }
+
+    get hasQueryPlans() {
+        return this.queryPlans && this.queryPlans.length > 0;
+    }
+
+    handleCloseQueryPlans() {
+        this.queryPlans = [];
+    }
+
+    // --- Results Grid ---
+
+    get hasQueryResults() {
+        return this.queryColumns.length > 0;
+    }
+
+    get hasNextRecordsUrl() {
+        return Boolean(this.nextRecordsUrl);
+    }
+
+    get querySortDirectionLabel() {
+        return this.querySortAsc ? 'ASC' : 'DESC';
+    }
+
+    get computedQueryHeaders() {
+        return this.queryColumns.map((col) => {
+            let sortIndicator = '';
+            if (this.querySortColumn === col) {
+                sortIndicator = this.querySortAsc ? '▲' : '▼';
+            }
+            return {
+                col,
+                sortIndicator,
+                filterValue: this.columnFilters[col] || ''
+            };
+        });
+    }
+
+    get filteredQueryRows() {
+        const list = this.getAllFilteredExportRows();
+        const cache = this._filteredGridCache;
+        if (
+            cache &&
+            cache.list === list &&
+            cache.queryColumns === this.queryColumns &&
+            cache.readOnlyMode === this.readOnlyMode &&
+            cache.gridInlineEditMode === this.gridInlineEditMode &&
+            cache.dirtyGridEdits === this.dirtyGridEdits
+        ) {
+            return cache.result;
+        }
+
+        const canEditGrid = !this.readOnlyMode && this.gridInlineEditMode;
+        const result = list.slice(0, 500).map((row) => {
+            const recEdits =
+                (row._recordId && this.dirtyGridEdits[row._recordId] && this.dirtyGridEdits[row._recordId].fields) ||
+                {};
+            const isRowDirty = Object.keys(recEdits).length > 0;
+
+            return {
+                ...row,
+                _rowClass: isRowDirty ? 'row-dirty' : '',
+                _cells: this.queryColumns.map((col) => {
+                    const rawVal = row._rawFlat[col];
+                    const strVal = rawVal === undefined || rawVal === null ? '' : String(rawVal);
+                    const isSubquery = Boolean(row._subqueries && row._subqueries[col]);
+                    const isTopLevelField =
+                        !col.includes('.') &&
+                        col !== 'Id' &&
+                        col !== 'CreatedDate' &&
+                        col !== 'LastModifiedDate' &&
+                        col !== 'SystemModstamp' &&
+                        !isSubquery;
+                    const isEditableCell = canEditGrid && Boolean(row._recordId) && isTopLevelField;
+                    const draftValue = Object.prototype.hasOwnProperty.call(recEdits, col) ? recEdits[col] : strVal;
+
+                    return {
+                        col,
+                        value: strVal,
+                        draftValue,
+                        isSubquery,
+                        isEditableCell,
+                        isRecordId: !isSubquery && isValidSalesforceId(strVal)
+                    };
+                })
+            };
+        });
+
+        this._filteredGridCache = {
+            list,
+            queryColumns: this.queryColumns,
+            readOnlyMode: this.readOnlyMode,
+            gridInlineEditMode: this.gridInlineEditMode,
+            dirtyGridEdits: this.dirtyGridEdits,
+            result
+        };
+        return result;
+    }
+
+    get hasActiveGridFilters() {
+        const hasGlobal = Boolean((this.queryRowFilter || '').trim());
+        const hasCol = Object.values(this.columnFilters || {}).some((v) => v && v.trim() !== '');
+        return hasGlobal || hasCol || Boolean(this.querySortColumn);
+    }
+
+    get isGridRowCapped() {
+        return this.queryRows.length > 500;
+    }
+
+    handleClearGridFilters() {
+        this.queryRowFilter = '';
+        this.columnFilters = {};
+        this.querySortColumn = '';
+        this.querySortAsc = true;
+    }
+
+    handleQueryRowFilterChange(event) {
+        this.queryRowFilter = event.target.value;
+    }
+
+    handleSortQueryColumn(event) {
+        const col = event.currentTarget.dataset.col;
+        if (!col) return;
+        if (this.querySortColumn === col) {
+            this.querySortAsc = !this.querySortAsc;
+        } else {
+            this.querySortColumn = col;
+            this.querySortAsc = true;
+        }
+    }
+
+    handleColumnFilterInput(event) {
+        const col = event.target.dataset.col;
+        const val = event.target.value;
+        this.columnFilters = {
+            ...this.columnFilters,
+            [col]: val
+        };
+    }
+
+    handleInspectRelatedId(event) {
+        const targetId = event.currentTarget.dataset.id;
+        if (!targetId || !isValidSalesforceId(targetId)) return;
+        this.dispatchEvent(new CustomEvent('inspectrecord', { detail: { recordId: targetId } }));
+    }
+
+    // --- Child Subquery Drawer ---
+
+    get hasActiveSubqueryModal() {
+        return this.activeSubqueryRows.length > 0;
+    }
+
+    handleOpenSubqueryModal(event) {
+        const rowIndex = Number(event.currentTarget.dataset.rowindex);
+        const col = event.currentTarget.dataset.col;
+        const row = this.queryRows[rowIndex];
+        if (!row || !row._subqueries || !row._subqueries[col]) return;
+
+        const childRecs = row._subqueries[col];
+        const flatChildren = childRecs.map((r) => {
+            const out = {};
+            flattenRecordWithSubqueries(r, '', out, {});
+            return out;
+        });
+
+        const colSet = new Set();
+        flatChildren.forEach((fc) => Object.keys(fc).forEach((k) => colSet.add(k)));
+        const cols = Array.from(colSet);
+
+        this.activeSubqueryTitle = `${col} (Parent: ${row._recordId || 'Row ' + row._rowNum})`;
+        this.activeSubqueryCols = cols;
+        this.activeSubqueryRows = flatChildren.map((fc, idx) => ({
+            _key: 'subrow_' + idx,
+            _raw: fc,
+            _cells: cols.map((c) => {
+                const v = fc[c] === undefined || fc[c] === null ? '' : String(fc[c]);
+                return {
+                    col: c,
+                    value: v,
+                    isRecordId: isValidSalesforceId(v)
+                };
+            })
+        }));
+    }
+
+    handleCloseSubqueryModal() {
+        this.activeSubqueryTitle = '';
+        this.activeSubqueryCols = [];
+        this.activeSubqueryRows = [];
+    }
+
+    handleCopySubqueryExcel() {
+        const lines = [
+            this.activeSubqueryCols.join('\t'),
+            ...this.activeSubqueryRows.map((r) =>
+                r._cells.map((c) => String(c.value || '').replace(/\t|\n/g, ' ')).join('\t')
+            )
+        ];
+        copyTextToClipboard(lines.join('\n')).then(() => {
+            this.showToast('Copied', `Copied ${this.activeSubqueryRows.length} child record(s) for Excel!`, 'success');
+        });
+    }
+
+    // --- Inline Grid Editing & Row Delete ---
+
+    handleGridCellEditInput(event) {
+        const recId = event.target.dataset.recordid;
+        const sobjectType = event.target.dataset.sobject || this.detectedFromObject || 'Account';
+        const col = event.target.dataset.col;
+        const val = event.target.value;
+        if (!recId || !col) return;
+
+        const existing = this.dirtyGridEdits[recId] || { sobjectType, fields: {} };
+        this.dirtyGridEdits = {
+            ...this.dirtyGridEdits,
+            [recId]: {
+                sobjectType,
+                fields: {
+                    ...existing.fields,
+                    [col]: val
+                }
+            }
+        };
+    }
+
+    get dirtyGridRecordCount() {
+        return Object.keys(this.dirtyGridEdits).length;
+    }
+
+    get hasDirtyGridEdits() {
+        return this.dirtyGridRecordCount > 0;
+    }
+
+    handleDiscardGridEdits() {
+        this.dirtyGridEdits = {};
+    }
+
+    async handleSaveGridEdits() {
+        if (this.readOnlyMode) {
+            this.showToast('Safe Mode Active', 'Unlock Read-Only Safe Mode in the header to save changes.', 'warning');
+            return;
+        }
+        const recordIds = Object.keys(this.dirtyGridEdits);
+        if (!recordIds.length || typeof this.restRequestFn !== 'function') return;
+
+        if (typeof this.confirmWriteFn === 'function') {
+            const allowed = await this.confirmWriteFn({
+                operationType: 'grid_save',
+                objectName: this.detectedFromObject || 'Record',
+                recordCount: recordIds.length
+            });
+            if (!allowed) return;
+        }
+
+        this.isSavingGridEdits = true;
+        this.queryError = '';
+
+        let savedCount = 0;
+        const savedPayloadsById = new Map();
+        const remainingDirty = {};
+        try {
+            const uniqueTypes = Array.from(
+                new Set(recordIds.map((recId) => this.dirtyGridEdits[recId]?.sobjectType).filter(Boolean))
+            );
+            const fieldTypeMapByObject = new Map();
+            if (typeof this.getObjectDescribeFn === 'function' && uniqueTypes.length > 0) {
+                const descPairs = await Promise.all(
+                    uniqueTypes.map(async (sobjectType) => [sobjectType, await this.getObjectDescribeFn(sobjectType)])
+                );
+                descPairs.forEach(([sobjectType, desc]) => {
+                    fieldTypeMapByObject.set(
+                        sobjectType,
+                        new Map(((desc && desc.fields) || []).map((f) => [f.name, f.type]))
+                    );
+                });
+            }
+
+            const preparedEntries = recordIds.map((recId) => {
+                const entry = this.dirtyGridEdits[recId];
+                const fieldTypeMap = fieldTypeMapByObject.get(entry.sobjectType) || new Map();
+                const payload = {};
+                Object.keys(entry.fields).forEach((col) => {
+                    payload[col] = coerceValueForFieldType(entry.fields[col], fieldTypeMap.get(col) || 'string');
+                });
+                return { recId, entry, payload };
+            });
+
+            let firstError = '';
+            if (preparedEntries.length === 1) {
+                const { recId, entry, payload } = preparedEntries[0];
+                await this.restRequestFn(
+                    `/sobjects/${encodeURIComponent(entry.sobjectType)}/${encodeURIComponent(recId)}`,
+                    'PATCH',
+                    payload
+                );
+                savedPayloadsById.set(recId, payload);
+                savedCount = 1;
+            } else {
+                for (let i = 0; i < preparedEntries.length; i += 200) {
+                    const chunk = preparedEntries.slice(i, i + 200);
+                    const batchBody = {
+                        allOrNone: false,
+                        records: chunk.map(({ recId, entry, payload }) => ({
+                            attributes: { type: entry.sobjectType },
+                            Id: recId,
+                            ...payload
+                        }))
+                    };
+                    let saveResults = null;
+                    try {
+                        // eslint-disable-next-line no-await-in-loop
+                        const res = await this.restRequestFn('/composite/sobjects', 'PATCH', batchBody);
+                        if (Array.isArray(res && res.body)) {
+                            saveResults = res.body;
+                        }
+                    } catch (batchErr) {
+                        if (Array.isArray(batchErr && batchErr.body)) {
+                            saveResults = batchErr.body;
+                        } else {
+                            throw batchErr;
+                        }
+                    }
+
+                    if (!Array.isArray(saveResults)) {
+                        throw new Error('Unexpected response format from SObject Collections PATCH.');
+                    }
+
+                    for (let idx = 0; idx < chunk.length; idx++) {
+                        const { recId, entry, payload } = chunk[idx];
+                        const sr = saveResults[idx];
+                        if (sr && sr.success === true) {
+                            savedPayloadsById.set(recId, payload);
+                            savedCount++;
+                        } else {
+                            remainingDirty[recId] = entry;
+                            if (!firstError) {
+                                const firstErrObj = sr && Array.isArray(sr.errors) && sr.errors[0];
+                                firstError = (firstErrObj && firstErrObj.message) || `Failed updating record ${recId}`;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (savedPayloadsById.size > 0) {
+                this.queryRows = this.queryRows.map((row) => {
+                    const updated = savedPayloadsById.get(row._recordId);
+                    if (!updated) return row;
+                    return {
+                        ...row,
+                        _rawFlat: {
+                            ...row._rawFlat,
+                            ...updated
+                        }
+                    };
+                });
+            }
+
+            this.dirtyGridEdits = remainingDirty;
+            if (firstError) {
+                this.queryError = `Grid update failed for ${Object.keys(remainingDirty).length} record(s): ${firstError}`;
+                this.showToast('Grid Save Error', this.queryError, 'error');
+            } else {
+                this.showToast('Grid Changes Saved', `Updated ${savedCount} record(s) successfully.`, 'success');
+            }
+        } catch (err) {
+            if (savedPayloadsById.size > 0) {
+                this.queryRows = this.queryRows.map((row) => {
+                    const updated = savedPayloadsById.get(row._recordId);
+                    if (!updated) return row;
+                    return {
+                        ...row,
+                        _rawFlat: {
+                            ...row._rawFlat,
+                            ...updated
+                        }
+                    };
+                });
+                const nextDirty = {};
+                recordIds.forEach((recId) => {
+                    if (!savedPayloadsById.has(recId)) {
+                        nextDirty[recId] = this.dirtyGridEdits[recId];
+                    }
+                });
+                this.dirtyGridEdits = nextDirty;
+            }
+            this.queryError = `Grid update failed after ${savedCount} record(s): ` + (err.message || String(err));
+            this.showToast('Grid Save Error', this.queryError, 'error');
+        } finally {
+            this.isSavingGridEdits = false;
+        }
+    }
+
+    async handleDeleteQueryRowRecord(event) {
+        if (this.readOnlyMode) {
+            this.showToast(
+                'Safe Mode Active',
+                'Unlock Read-Only Safe Mode in the header to delete records.',
+                'warning'
+            );
+            return;
+        }
+        const recId = event.currentTarget.dataset.id;
+        const sobjectType = event.currentTarget.dataset.sobject || this.detectedFromObject || 'Account';
+        if (!recId || typeof this.restRequestFn !== 'function') return;
+
+        if (typeof this.confirmWriteFn === 'function') {
+            const allowed = await this.confirmWriteFn({
+                operationType: 'row_delete',
+                objectName: sobjectType,
+                recordCount: 1,
+                recordId: recId
+            });
+            if (!allowed) return;
+        }
+
+        try {
+            await this.restRequestFn(
+                `/sobjects/${encodeURIComponent(sobjectType)}/${encodeURIComponent(recId)}`,
+                'DELETE'
+            );
+            this.queryRows = this.queryRows.filter((r) => r._recordId !== recId);
+            this.showToast('Record Deleted', `Deleted ${sobjectType} (${recId}).`, 'success');
+        } catch (err) {
+            this.showToast('Delete Failed', err.message || String(err), 'error');
+        }
+    }
+
+    // --- Saved Queries & Query History ---
+
+    loadQueryHistory() {
+        try {
+            const raw = window.localStorage.getItem(HISTORY_STORAGE_KEY);
+            if (raw) this.queryHistory = JSON.parse(raw);
+        } catch {
+            this.queryHistory = [];
+        }
+    }
+
+    saveQueryToHistory(q) {
+        const clean = q.trim();
+        const filtered = this.queryHistory.filter((item) => item.query !== clean);
+        const next = [
+            {
+                id: 'h_' + Date.now(),
+                query: clean,
+                preview: clean.replace(/\s+/g, ' ').slice(0, 75)
+            },
+            ...filtered
+        ].slice(0, 30);
+        this.queryHistory = next;
+        try {
+            window.localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(next));
+        } catch {
+            // Ignore localStorage quota/privacy errors
+        }
+        this.notifyQueriesUpdated();
+    }
+
+    handleSelectHistoryQuery(event) {
+        const val = event.target.value;
+        if (val) {
+            this.queryText = val;
+            this.cursorPosition = val.length;
+            this.cursorEnd = val.length;
+            this.syncSoqlTextareaDom();
+            this.runSoqlAutocomplete(val, val.length, val.length);
+            event.target.value = '';
+        }
+    }
+
+    loadSavedQueries() {
+        try {
+            const raw = window.localStorage.getItem(SAVED_QUERIES_STORAGE_KEY);
+            if (raw) this.savedQueries = JSON.parse(raw);
+        } catch {
+            this.savedQueries = [];
+        }
+    }
+
+    handleSaveQueryLabelChange(event) {
+        this.saveQueryLabelInput = event.target.value;
+    }
+
+    handleSaveNamedQuery() {
+        const cleanQuery = (this.queryText || '').trim();
+        if (!cleanQuery) return;
+        const label =
+            (this.saveQueryLabelInput || '').trim() ||
+            `${extractFromObject(cleanQuery) || 'Query'}: ${cleanQuery.slice(0, 35)}`;
+        const next = [
+            { id: 'sq_' + Date.now(), label, query: cleanQuery },
+            ...this.savedQueries.filter((s) => s.label !== label)
+        ];
+        this.savedQueries = next;
+        this.saveQueryLabelInput = '';
+        try {
+            window.localStorage.setItem(SAVED_QUERIES_STORAGE_KEY, JSON.stringify(next));
+            this.showToast('Query Saved', `Saved "${label}" to your Saved Queries.`, 'success');
+        } catch {
+            // Ignore localStorage quota/privacy errors
+        }
+        this.notifyQueriesUpdated();
+    }
+
+    handleSelectSavedQuery(event) {
+        const val = event.target.value;
+        if (val) {
+            this.queryText = val;
+            this.cursorPosition = val.length;
+            this.cursorEnd = val.length;
+            this.syncSoqlTextareaDom();
+            this.runSoqlAutocomplete(val, val.length, val.length);
+            event.target.value = '';
+        }
+    }
+
+    // --- Export Actions ---
+
+    getAllFilteredExportRows() {
+        const cache = this._filteredExportCache;
+        if (
+            cache &&
+            cache.queryRows === this.queryRows &&
+            cache.queryRowFilter === this.queryRowFilter &&
+            cache.columnFilters === this.columnFilters &&
+            cache.querySortColumn === this.querySortColumn &&
+            cache.querySortAsc === this.querySortAsc
+        ) {
+            return cache.result;
+        }
+        const result = filterQueryRows(
+            this.queryRows,
+            this.queryRowFilter,
+            this.columnFilters,
+            this.querySortColumn,
+            this.querySortAsc
+        );
+        this._filteredExportCache = {
+            queryRows: this.queryRows,
+            queryRowFilter: this.queryRowFilter,
+            columnFilters: this.columnFilters,
+            querySortColumn: this.querySortColumn,
+            querySortAsc: this.querySortAsc,
+            result
+        };
+        return result;
+    }
+
+    handleCopyQueryTable() {
+        const exportRows = this.getAllFilteredExportRows();
+        const lines = [
+            this.queryColumns.join('\t'),
+            ...exportRows.map((r) =>
+                this.queryColumns.map((col) => String(r._rawFlat[col] ?? '').replace(/\t|\n/g, ' ')).join('\t')
+            )
+        ];
+        copyTextToClipboard(lines.join('\n')).then(() => {
+            this.showToast('Copied', `Copied ${exportRows.length} row(s) for Excel!`, 'success');
+        });
+    }
+
+    handleCopyQueryCsv() {
+        const exportRows = this.getAllFilteredExportRows();
+        const rows = exportRows.map((r) => this.queryColumns.map((col) => r._rawFlat[col] ?? ''));
+        const csv = buildCsvString(this.queryColumns, rows);
+        copyTextToClipboard(csv).then(() => {
+            this.showToast('Copied', `Copied ${exportRows.length} row(s) as CSV!`, 'success');
+        });
+    }
+
+    handleCopyQueryJson() {
+        const exportRows = this.getAllFilteredExportRows().map((r) => r._rawFlat);
+        copyTextToClipboard(JSON.stringify(exportRows, null, 2)).then(() => {
+            this.showToast('Copied', `Copied ${exportRows.length} row(s) as JSON!`, 'success');
+        });
+    }
+
+    handleExportQueryCsv() {
+        const exportRows = this.getAllFilteredExportRows();
+        const rows = exportRows.map((r) => this.queryColumns.map((col) => r._rawFlat[col] ?? ''));
+        const csv = buildCsvString(this.queryColumns, rows);
+        this.triggerDownload(`${this.detectedFromObject || 'soql'}_export_${Date.now()}.csv`, csv);
+    }
+
+    handleExportQueryJson() {
+        const data = this.getAllFilteredExportRows().map((r) => r._rawFlat);
+        this.triggerDownload(
+            `${this.detectedFromObject || 'soql'}_export_${Date.now()}.json`,
+            JSON.stringify(data, null, 2)
+        );
+    }
+
+    handleSendQueryResultsToImport() {
+        const exportRows = this.getAllFilteredExportRows();
+        if (!exportRows.length) {
+            this.showToast('No Rows', 'Run a query with results before sending to Data Import.', 'info');
+            return;
+        }
+        const cols = this.queryColumns.filter(
+            (col) => col !== '_Object' && !this.queryRows.some((r) => r._subqueries && r._subqueries[col])
+        );
+        if (!cols.length) {
+            this.showToast('No Exportable Columns', 'No scalar columns found to send to Data Import.', 'warning');
+            return;
+        }
+        const lines = [
+            cols.join('\t'),
+            ...exportRows.map((r) => cols.map((c) => String(r._rawFlat[c] ?? '').replace(/\t|\r?\n/g, ' ')).join('\t'))
+        ];
+        const tsv = lines.join('\n');
+        const targetObj = this.detectedFromObject || exportRows[0]?._sobjectType || 'Account';
+        const hasIdCol = cols.some((c) => c.toLowerCase() === 'id');
+        this.dispatchEvent(
+            new CustomEvent('sendtoimport', {
+                detail: {
+                    objectName: targetObj,
+                    action: hasIdCol ? 'update' : 'insert',
+                    rawText: tsv,
+                    uploadFileName: 'From Data Export'
+                }
+            })
+        );
+    }
+
+    triggerDownload(fileName, content) {
+        const result = downloadTextFile(fileName, content);
+        if (result.ok) {
+            this.showToast('Download Started', `Downloading ${fileName}`, 'success');
+        } else {
+            this.showToast(
+                'Download Failed',
+                result.error || 'Browser blocked file download. Use Copy CSV / Copy JSON instead.',
+                'error'
+            );
+        }
+    }
+
+    showToast(title, message, variant = 'info') {
+        this.dispatchEvent(new ShowToastEvent({ title, message, variant }));
+    }
+}

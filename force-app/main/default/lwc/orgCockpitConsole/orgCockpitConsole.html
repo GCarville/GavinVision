@@ -1,0 +1,716 @@
+<template>
+    <div class={shellClass}>
+        <!-- Top Workspace Header -->
+        <header class={headerClass}>
+            <div class="header-brand">
+                <div class="brand-icon-wrap">
+                    <lightning-icon
+                        icon-name="utility:setup_assistant_guide"
+                        size="small"
+                        variant="inverse"
+                    ></lightning-icon>
+                </div>
+                <div>
+                    <div class="brand-title-row">
+                        <h1 class="brand-title">OrgCockpit</h1>
+                        <template lwc:if={orgEnvironment.badgeLabel}>
+                            <span class={orgEnvironment.badgeClass}>{orgEnvironment.badgeLabel}</span>
+                        </template>
+                    </div>
+                    <p lwc:if={apiVersionLabel} class="brand-subtitle">Salesforce API {apiVersionLabel}</p>
+                </div>
+            </div>
+
+            <template lwc:if={hasDevToolsAccess}>
+                <!-- Global Search & Command Palette Trigger -->
+                <button
+                    type="button"
+                    class="header-global-search cmd-palette-trigger"
+                    onclick={handleOpenCommandPalette}
+                    title="Global Search &amp; Commands (Cmd+K / Ctrl+K)"
+                >
+                    <lightning-icon icon-name="utility:search" size="xx-small" variant="inverse"></lightning-icon>
+                    <span class="header-search-placeholder">
+                        Search records, objects, users, queries, commands...
+                    </span>
+                    <span class="header-search-kbd">&#8984;K</span>
+                </button>
+
+                <!-- Org, Guardrail, Theme & Bridge Status Pills -->
+                <div class="header-badges">
+                    <button
+                        type="button"
+                        class={themeToggleClass}
+                        data-action="toggle-theme"
+                        onclick={handleToggleTheme}
+                        title={themeToggleTitle}
+                    >
+                        <lightning-icon icon-name={themeToggleIcon} size="xx-small" variant="inverse"></lightning-icon>
+                        <span>{themeToggleLabel}</span>
+                    </button>
+                    <button
+                        type="button"
+                        class={safeModeBtnClass}
+                        onclick={handleToggleSafeMode}
+                        title={safeModeBtnTitle}
+                    >
+                        {safeModeBtnLabel}
+                    </button>
+                    <button
+                        type="button"
+                        class={quickUserTriggerClass}
+                        onclick={handleToggleUserPopover}
+                        title="Quick User Search &amp; Actions (LoginAs, Debug Logs, Debug Mode, PSets)"
+                    >
+                        <lightning-icon icon-name="utility:people" size="xx-small"></lightning-icon>
+                        <span>Quick Users</span>
+                    </button>
+                    <template lwc:if={isInUtilityBar}>
+                        <button
+                            type="button"
+                            class="window-action-btn"
+                            data-action="expand-utility"
+                            onclick={handleToggleUtilityExpand}
+                            title={expandUtilityTitle}
+                        >
+                            <lightning-icon icon-name={expandUtilityIcon} size="xx-small"></lightning-icon>
+                            <span>{expandUtilityLabel}</span>
+                        </button>
+                        <div class="popout-menu-wrap">
+                            <button
+                                type="button"
+                                class="window-action-btn primary"
+                                data-action="popout-menu"
+                                onclick={handleTogglePopOutMenu}
+                                aria-expanded={isPopOutMenuOpen}
+                                title="Open workspace in a separate window, new browser tab, or full screen tab"
+                            >
+                                &#8599; Pop Out &#9662;
+                            </button>
+                            <template lwc:if={isPopOutMenuOpen}>
+                                <div class="popout-menu-backdrop" onclick={handleClosePopOutMenu}></div>
+                                <div class="popout-menu" role="menu" aria-label="Workspace transition options">
+                                    <button
+                                        type="button"
+                                        class="popout-menu-item"
+                                        data-action="popout-window"
+                                        role="menuitem"
+                                        onclick={handlePopOutSeparateWindow}
+                                    >
+                                        <span class="popout-item-title">&#8599; Separate Window</span>
+                                        <span class="popout-item-sub">
+                                            Detached popup window; keeps this page open
+                                        </span>
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="popout-menu-item"
+                                        data-action="popout-new-tab"
+                                        role="menuitem"
+                                        onclick={handlePopOutNewTab}
+                                    >
+                                        <span class="popout-item-title">&#128466; New Browser Tab</span>
+                                        <span class="popout-item-sub"> Opens full workspace in a new browser tab </span>
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="popout-menu-item"
+                                        data-action="popout-same-tab"
+                                        role="menuitem"
+                                        onclick={handlePopOutFullWorkspace}
+                                    >
+                                        <span class="popout-item-title">&#9974; Full Screen (This Tab)</span>
+                                        <span class="popout-item-sub"> Navigates current tab to full OrgCockpit </span>
+                                    </button>
+                                </div>
+                            </template>
+                        </div>
+                    </template>
+                    <template lwc:else>
+                        <template lwc:if={showFollowRecordToggle}>
+                            <button
+                                type="button"
+                                class={followRecordBtnClass}
+                                data-action="toggle-follow-record"
+                                onclick={handleToggleFollowRecord}
+                                title={followRecordBtnTitle}
+                            >
+                                {followRecordBtnLabel}
+                            </button>
+                        </template>
+                        <button
+                            type="button"
+                            class="window-action-btn primary"
+                            data-action="popout-window"
+                            onclick={handlePopOutSeparateWindow}
+                            title="Open a detached OrgCockpit window carrying your current workspace state"
+                        >
+                            &#8599; New Window
+                        </button>
+                    </template>
+                    <span class={bridgeStatusClass}>
+                        <lightning-icon icon-name={bridgeStatusIcon} size="xx-small" variant="inverse"></lightning-icon>
+                        {bridgeStatusLabel}
+                    </span>
+                    <template lwc:if={orgInfo.username}>
+                        <span class="status-pill" title="Current Logged-in User">
+                            <lightning-icon icon-name="utility:user" size="xx-small" variant="inverse"></lightning-icon>
+                            {orgInfo.username}
+                        </span>
+                    </template>
+                    <template lwc:if={userProfileName}>
+                        <span class="status-pill" title="User Profile"> {userProfileName} </span>
+                    </template>
+                </div>
+            </template>
+        </header>
+
+        <!-- Authorized Workspace -->
+        <template lwc:if={hasDevToolsAccess}>
+            <!-- Production Guardrail Banner -->
+            <template lwc:if={isProductionOrg}>
+                <div class={prodBannerClass}>
+                    <div class="prod-banner-text">
+                        <span class="prod-banner-pill">PRODUCTION ORG</span>
+                        <span>{prodBannerMessage}</span>
+                    </div>
+                    <button type="button" class="prod-banner-btn" onclick={handleToggleSafeMode}>
+                        {prodBannerActionLabel}
+                    </button>
+                </div>
+            </template>
+
+            <!-- Hidden Visualforce REST & Tooling API Bridge -->
+            <iframe src={bridgeUrl} class="bridge-iframe" title="OrgCockpit Bridge" onload={handleBridgeIframeLoad}>
+            </iframe>
+
+            <!-- Global Search & Command Palette (Cmd+K / Ctrl+K) -->
+            <template lwc:if={isCommandPaletteOpen}>
+                <c-sf-command-palette
+                    bridge-ready={bridgeReady}
+                    read-only-mode={isSafeMode}
+                    is-production={isProductionOrg}
+                    is-dark-mode={isDarkMode}
+                    is-in-utility-bar={isInUtilityBar}
+                    is-utility-expanded={isUtilityExpanded}
+                    all-objects-list={allObjectsList}
+                    key-prefix-map={keyPrefixToObjectMap}
+                    saved-queries={paletteSavedQueries}
+                    query-history={paletteQueryHistory}
+                    users={commandPaletteUsers}
+                    is-searching-users={isSearchingPaletteUsers}
+                    record-results={paletteRecordResults}
+                    is-searching-records={isSearchingPaletteRecords}
+                    onsearchusers={handleCommandPaletteUserSearch}
+                    onsearchrecords={handleCommandPaletteRecordSearch}
+                    onexecutecommand={handleCommandPaletteExecute}
+                    onclose={handleCloseCommandPalette}
+                ></c-sf-command-palette>
+            </template>
+
+            <!-- Safety Confirmation Gate Modal -->
+            <template lwc:if={safetyModal.isOpen}>
+                <div
+                    class="safety-modal-backdrop"
+                    onclick={handleCancelSafetyModal}
+                    role="dialog"
+                    aria-modal="true"
+                    aria-label={safetyModal.title}
+                >
+                    <div class="safety-modal-dialog" onclick={handleSafetyModalDialogClick}>
+                        <div class={safetyModalHeaderClass}>
+                            <strong>{safetyModal.title}</strong>
+                            <button
+                                type="button"
+                                class="safety-close-btn"
+                                onclick={handleCancelSafetyModal}
+                                aria-label="Close confirmation dialog"
+                            >
+                                &times;
+                            </button>
+                        </div>
+                        <div class="safety-modal-body">
+                            <p class="safety-modal-message">{safetyModal.message}</p>
+                            <template lwc:if={safetyModal.requiredKeyword}>
+                                <div class="safety-keyword-box">
+                                    <label class="safety-keyword-label">
+                                        Type <code>{safetyModal.requiredKeyword}</code> to proceed:
+                                    </label>
+                                    <input
+                                        type="text"
+                                        class="inline-input safety-keyword-input"
+                                        placeholder={safetyModal.requiredKeyword}
+                                        value={safetyModal.typedKeyword}
+                                        oninput={handleSafetyKeywordInput}
+                                        onkeydown={handleSafetyModalKeyDown}
+                                    />
+                                </div>
+                            </template>
+                        </div>
+                        <div class="safety-modal-footer">
+                            <button type="button" class="safety-cancel-btn" onclick={handleCancelSafetyModal}>
+                                Cancel
+                            </button>
+                            <button
+                                type="button"
+                                class="safety-confirm-btn"
+                                onclick={handleConfirmSafetyModal}
+                                disabled={isSafetyConfirmDisabled}
+                            >
+                                {safetyModal.confirmLabel}
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </template>
+
+            <!-- Header Quick Users Floating Popover -->
+            <template lwc:if={isUserPopoverOpen}>
+                <div class="quick-user-backdrop" onclick={handleCloseUserPopover}></div>
+                <div class="quick-user-popover" role="dialog" aria-label="Quick User Search and Actions">
+                    <c-sf-user-quick-actions
+                        variant="compact"
+                        bridge-ready={bridgeReady}
+                        read-only-mode={isSafeMode}
+                        search-term={userSearchTerm}
+                        active-filter={userActiveFilter}
+                        user-type-filter={userTypeFilter}
+                        search-results={userSearchResults}
+                        is-searching={isSearchingUsers}
+                        search-error={userSearchError}
+                        selected-user={selectedUserViewModel}
+                        is-loading-user-detail={isLoadingUserDetail}
+                        debug-levels={userDebugLevels}
+                        selected-debug-level-id={selectedUserDebugLevelId}
+                        trace-duration-minutes={userTraceDurationMinutes}
+                        user-perm-sets={userPermSets}
+                        user-perm-set-groups={userPermSetGroups}
+                        available-perm-sets={availablePermSets}
+                        available-perm-set-groups={availablePermSetGroups}
+                        active-perm-drawer={activeUserPermDrawer}
+                        is-loading-permissions={isLoadingUserPerms}
+                        permissions-error={userPermsError}
+                        action-in-progress={userActionInProgress}
+                        action-error={userActionError}
+                        onusersearch={handleUserSearch}
+                        onselectuser={handleSelectUser}
+                        onselectnetwork={handleSelectUserNetwork}
+                        ontracedurationchange={handleUserTraceDurationChange}
+                        ondebuglevelchange={handleUserDebugLevelChange}
+                        onenablelogs={handleEnableUserLogs}
+                        ondisablelogs={handleDisableUserLogs}
+                        ontoggledebugmode={handleToggleUserDebugMode}
+                        onresetpassword={handleResetUserPassword}
+                        ontogglefreeze={handleToggleUserFreeze}
+                        onopenpermdrawer={handleOpenUserPermDrawer}
+                        onassignperm={handleAssignUserPerm}
+                        onremoveperm={handleRemoveUserPerm}
+                        oncopytext={handleCopyFromUserActions}
+                        oninspectrecord={handleInspectUserRecord}
+                        onviewuserlogs={handleViewUserLogs}
+                        onexpanduserstab={handleExpandUsersTab}
+                        onclosepopover={handleCloseUserPopover}
+                    ></c-sf-user-quick-actions>
+                </div>
+            </template>
+
+            <!-- Top Navigation Bar (Data -> Schema -> Runtime & Observability -> Admin) -->
+            <nav class="devtools-nav" role="tablist">
+                <button
+                    class={tabRecordClass}
+                    data-tab="record"
+                    role="tab"
+                    aria-selected={isTabRecord}
+                    onclick={handleSwitchTab}
+                    title="Record All-Fields Inspector"
+                >
+                    <lightning-icon icon-name="utility:search" size="x-small"></lightning-icon>
+                    Record Inspector
+                </button>
+                <button
+                    class={tabSoqlClass}
+                    data-tab="soql"
+                    role="tab"
+                    aria-selected={isTabSoql}
+                    onclick={handleSwitchTab}
+                    title="Data Export (SOQL / SOSL)"
+                >
+                    <lightning-icon icon-name="utility:database" size="x-small"></lightning-icon>
+                    SOQL / SOSL
+                </button>
+                <button
+                    class={tabImportClass}
+                    data-tab="import"
+                    role="tab"
+                    aria-selected={isTabImport}
+                    onclick={handleSwitchTab}
+                    title="Data Import (REST &amp; Bulk API 2.0)"
+                >
+                    <lightning-icon icon-name="utility:upload" size="x-small"></lightning-icon>
+                    Data Import
+                </button>
+                <span class="nav-group-divider" aria-hidden="true"></span>
+                <button
+                    class={tabMetadataClass}
+                    data-tab="metadata"
+                    role="tab"
+                    aria-selected={isTabMetadata}
+                    onclick={handleSwitchTab}
+                    title="Object &amp; Field Metadata Explorer"
+                >
+                    <lightning-icon icon-name="utility:custom_apps" size="x-small"></lightning-icon>
+                    Metadata
+                </button>
+                <span class="nav-group-divider" aria-hidden="true"></span>
+                <button
+                    class={tabLogsClass}
+                    data-tab="logs"
+                    role="tab"
+                    aria-selected={isTabLogs}
+                    onclick={handleSwitchTab}
+                    title="Debug Logs &amp; Trace Flags"
+                >
+                    <lightning-icon icon-name="utility:bug" size="x-small"></lightning-icon>
+                    Debug Logs
+                </button>
+                <button
+                    class={tabEventsClass}
+                    data-tab="events"
+                    role="tab"
+                    aria-selected={isTabEvents}
+                    onclick={handleSwitchTab}
+                    title="Platform Events &amp; CDC Live Streamer"
+                >
+                    <lightning-icon icon-name="utility:broadcast" size="x-small"></lightning-icon>
+                    Events &amp; CDC
+                    <template lwc:if={eventStreamBadgeLabel}>
+                        <span class="nav-live-pill">{eventStreamBadgeLabel}</span>
+                    </template>
+                </button>
+                <button
+                    class={tabHealthClass}
+                    data-tab="health"
+                    role="tab"
+                    aria-selected={isTabHealth}
+                    onclick={handleSwitchTab}
+                    title="Org Health (Limits &amp; Async Jobs)"
+                >
+                    <lightning-icon icon-name="utility:metrics" size="x-small"></lightning-icon>
+                    Org Health
+                    <template lwc:if={orgHealthBadgeLabel}>
+                        <span class={orgHealthBadgeClass}>{orgHealthBadgeLabel}</span>
+                    </template>
+                </button>
+                <span class="nav-group-divider" aria-hidden="true"></span>
+                <button
+                    class={tabUsersClass}
+                    data-tab="users"
+                    role="tab"
+                    aria-selected={isTabUsers}
+                    onclick={handleSwitchTab}
+                    title="Users &amp; Permissions"
+                >
+                    <lightning-icon icon-name="utility:people" size="x-small"></lightning-icon>
+                    Users
+                </button>
+            </nav>
+
+            <!-- TAB 1: RECORD ALL-FIELDS INSPECTOR (preserved across tab switches) -->
+            <div class="tab-pane" hidden={isNotTabRecord}>
+                <c-sf-record-inspector
+                    bridge-ready={bridgeReady}
+                    read-only-mode={isSafeMode}
+                    is-production={isProductionOrg}
+                    rest-request-fn={boundRestRequest}
+                    get-object-describe-fn={boundGetObjectDescribe}
+                    resolve-object-name-fn={boundResolveObjectName}
+                    confirm-write-fn={boundConfirmWrite}
+                    onrecordselected={handleRecordSelectedFromInspector}
+                    onopenquery={handleOpenQueryEvent}
+                ></c-sf-record-inspector>
+            </div>
+
+            <!-- TAB 2: DATA EXPORT (SOQL / SOSL) (preserved across tab switches) -->
+            <div class="tab-pane" hidden={isNotTabSoql}>
+                <c-sf-soql-workspace
+                    bridge-ready={bridgeReady}
+                    read-only-mode={isSafeMode}
+                    is-production={isProductionOrg}
+                    all-objects-list={allObjectsList}
+                    org-info={orgInfo}
+                    rest-request-fn={boundRestRequest}
+                    get-object-describe-fn={boundGetObjectDescribe}
+                    confirm-write-fn={boundConfirmWrite}
+                    oninspectrecord={handleInspectRecordEvent}
+                    onsendtoimport={handleSendToImportEvent}
+                    onqueriesupdated={handleQueriesUpdated}
+                ></c-sf-soql-workspace>
+            </div>
+
+            <!-- TAB 3: DATA IMPORT (preserved across tab switches) -->
+            <div class="tab-pane" hidden={isNotTabImport}>
+                <c-sf-data-import
+                    bridge-ready={bridgeReady}
+                    is-active-tab={isTabImport}
+                    read-only-mode={isSafeMode}
+                    is-production={isProductionOrg}
+                    all-objects-list={allObjectsList}
+                    key-prefix-map={keyPrefixToObjectMap}
+                    rest-request-fn={boundRestRequest}
+                    get-object-describe-fn={boundGetObjectDescribe}
+                    confirm-write-fn={boundConfirmWrite}
+                    oninspectrecord={handleInspectRecordEvent}
+                ></c-sf-data-import>
+            </div>
+
+            <!-- TAB 4: OBJECT & FIELD METADATA EXPLORER (preserved across tab switches) -->
+            <div class="tab-pane" hidden={isNotTabMetadata}>
+                <c-sf-metadata-explorer
+                    bridge-ready={bridgeReady}
+                    is-active-tab={isTabMetadata}
+                    all-objects-list={allObjectsList}
+                    get-object-describe-fn={boundGetObjectDescribe}
+                    onopenquery={handleOpenQueryEvent}
+                    onopenimport={handleOpenImportFromMetadataEvent}
+                    onopenevents={handleOpenEventsFromMetadataEvent}
+                ></c-sf-metadata-explorer>
+            </div>
+
+            <!-- TAB 5: DEBUG LOGS & USER TRACE FLAG MANAGER -->
+            <template lwc:if={isTabLogs}>
+                <div class="devtools-body">
+                    <div class="panel-card">
+                        <div class="toolbar-row">
+                            <div class="toolbar-group">
+                                <lightning-button
+                                    label={logSidebarToggleLabel}
+                                    icon-name="utility:side_list"
+                                    onclick={handleToggleLogSidebar}
+                                >
+                                </lightning-button>
+                                <lightning-button
+                                    label="Refresh Logs"
+                                    variant="brand"
+                                    icon-name="utility:refresh"
+                                    onclick={handleRefreshDebugLogs}
+                                    disabled={isLoadingLogs}
+                                >
+                                </lightning-button>
+                                <lightning-button
+                                    label="Enable 30-Min Debug Trace on My User"
+                                    variant="success"
+                                    icon-name="utility:record"
+                                    onclick={handleEnableMyTraceFlag}
+                                    disabled={isLoadingLogs}
+                                >
+                                </lightning-button>
+                                <lightning-button
+                                    label="Upload .log"
+                                    icon-name="utility:upload"
+                                    onclick={handleTriggerLogFileUpload}
+                                >
+                                </lightning-button>
+                                <input
+                                    type="file"
+                                    class="log-file-input"
+                                    accept=".log,.txt,text/plain"
+                                    onchange={handleLogFileChange}
+                                />
+                                <lightning-button
+                                    label="Paste Log"
+                                    icon-name="utility:paste"
+                                    onclick={handleToggleLogPasteDrawer}
+                                >
+                                </lightning-button>
+                                <template lwc:if={traceFlagStatusMessage}>
+                                    <span class="type-badge">{traceFlagStatusMessage}</span>
+                                </template>
+                                <template lwc:if={logFilterUserId}>
+                                    <span class="filter-chip active user-log-filter-chip">
+                                        User: {logFilterUserName}
+                                        <button
+                                            type="button"
+                                            class="query-tab-close"
+                                            onclick={handleClearLogUserFilter}
+                                            title="Clear user filter and load all logs"
+                                        >
+                                            &times;
+                                        </button>
+                                    </span>
+                                </template>
+                            </div>
+                            <div class="toolbar-group">
+                                <lightning-input
+                                    type="search"
+                                    variant="label-hidden"
+                                    placeholder="Filter logs by User, Operation, Status..."
+                                    value={logListFilter}
+                                    onchange={handleLogListFilterChange}
+                                    style="width: 260px"
+                                >
+                                </lightning-input>
+                            </div>
+                        </div>
+
+                        <template lwc:if={showLogPasteDrawer}>
+                            <div class="slds-m-top_small">
+                                <textarea
+                                    class="log-paste-editor"
+                                    placeholder="Paste raw Salesforce Apex debug log text here..."
+                                    oninput={handlePastedLogDraftChange}
+                                >
+{pastedLogDraft}</textarea>
+                                <div class="toolbar-group slds-m-top_x-small">
+                                    <lightning-button
+                                        label="Visualise Pasted Log"
+                                        variant="brand"
+                                        onclick={handleLoadPastedLog}
+                                    >
+                                    </lightning-button>
+                                    <lightning-button label="Cancel" onclick={handleToggleLogPasteDrawer}>
+                                    </lightning-button>
+                                </div>
+                            </div>
+                        </template>
+                    </div>
+
+                    <template lwc:if={logsError}>
+                        <div class="error-banner">{logsError}</div>
+                    </template>
+
+                    <div class={logsSplitLayoutClass}>
+                        <template lwc:if={showLogSidebar}>
+                            <div class="panel-card">
+                                <h3 class="slds-text-title_caps slds-m-bottom_x-small">
+                                    Recent Apex Debug Logs ({filteredDebugLogs.length})
+                                </h3>
+                                <div class="sidebar-list">
+                                    <template for:each={filteredDebugLogs} for:item="lg">
+                                        <div
+                                            key={lg.Id}
+                                            class={lg.itemClass}
+                                            data-id={lg.Id}
+                                            onclick={handleSelectDebugLog}
+                                        >
+                                            <div>
+                                                <div><strong>{lg.Operation}</strong></div>
+                                                <div class="slds-text-color_weak" style="font-size: 0.72rem">
+                                                    {lg.userName} &bull; {lg.formattedTime} &bull; {lg.sizeKb} KB
+                                                </div>
+                                            </div>
+                                            <span class="type-badge">{lg.Status}</span>
+                                        </div>
+                                    </template>
+                                </div>
+                            </div>
+                        </template>
+
+                        <div>
+                            <c-sf-log-visualiser
+                                raw-log-body={rawLogBody}
+                                log-metadata={activeLogMetadata}
+                                is-loading={isLoadingLogBody}
+                                ondownloadlog={handleDownloadLogFile}
+                                onopenquery={handleOpenQueryEvent}
+                                oninspectrecord={handleInspectRecordEvent}
+                            ></c-sf-log-visualiser>
+                        </div>
+                    </div>
+                </div>
+            </template>
+
+            <!-- TAB 6: USER QUICK SEARCH & ACTIONS -->
+            <template lwc:if={isTabUsers}>
+                <div class="devtools-body">
+                    <c-sf-user-quick-actions
+                        variant="full"
+                        bridge-ready={bridgeReady}
+                        read-only-mode={isSafeMode}
+                        search-term={userSearchTerm}
+                        active-filter={userActiveFilter}
+                        user-type-filter={userTypeFilter}
+                        search-results={userSearchResults}
+                        is-searching={isSearchingUsers}
+                        search-error={userSearchError}
+                        selected-user={selectedUserViewModel}
+                        is-loading-user-detail={isLoadingUserDetail}
+                        debug-levels={userDebugLevels}
+                        selected-debug-level-id={selectedUserDebugLevelId}
+                        trace-duration-minutes={userTraceDurationMinutes}
+                        user-perm-sets={userPermSets}
+                        user-perm-set-groups={userPermSetGroups}
+                        available-perm-sets={availablePermSets}
+                        available-perm-set-groups={availablePermSetGroups}
+                        active-perm-drawer={activeUserPermDrawer}
+                        is-loading-permissions={isLoadingUserPerms}
+                        permissions-error={userPermsError}
+                        action-in-progress={userActionInProgress}
+                        action-error={userActionError}
+                        onusersearch={handleUserSearch}
+                        onselectuser={handleSelectUser}
+                        onselectnetwork={handleSelectUserNetwork}
+                        ontracedurationchange={handleUserTraceDurationChange}
+                        ondebuglevelchange={handleUserDebugLevelChange}
+                        onenablelogs={handleEnableUserLogs}
+                        ondisablelogs={handleDisableUserLogs}
+                        ontoggledebugmode={handleToggleUserDebugMode}
+                        onresetpassword={handleResetUserPassword}
+                        ontogglefreeze={handleToggleUserFreeze}
+                        onopenpermdrawer={handleOpenUserPermDrawer}
+                        onassignperm={handleAssignUserPerm}
+                        onremoveperm={handleRemoveUserPerm}
+                        oncopytext={handleCopyFromUserActions}
+                        oninspectrecord={handleInspectUserRecord}
+                        onviewuserlogs={handleViewUserLogs}
+                    ></c-sf-user-quick-actions>
+                </div>
+            </template>
+
+            <!-- TAB 7: PLATFORM EVENTS & CDC LIVE STREAMER (preserved across tab switches) -->
+            <div class="tab-pane" hidden={isNotTabEvents}>
+                <c-sf-event-streamer
+                    bridge-ready={bridgeReady}
+                    is-active-tab={isTabEvents}
+                    read-only-mode={isSafeMode}
+                    is-production={isProductionOrg}
+                    all-objects-list={allObjectsList}
+                    rest-request-fn={boundRestRequest}
+                    get-object-describe-fn={boundGetObjectDescribe}
+                    confirm-write-fn={boundConfirmWrite}
+                    cometd-subscribe-fn={boundCometdSubscribe}
+                    cometd-unsubscribe-fn={boundCometdUnsubscribe}
+                    cometd-disconnect-fn={boundCometdDisconnect}
+                    oninspectrecord={handleInspectRecordEvent}
+                    onopenmetadata={handleOpenMetadataFromEvents}
+                    onstreamstatuschange={handleEventStreamStatusChange}
+                ></c-sf-event-streamer>
+            </div>
+
+            <!-- TAB 8: ORG HEALTH (LIMITS & ASYNC JOBS) (preserved across tab switches) -->
+            <div class="tab-pane" hidden={isNotTabHealth}>
+                <c-sf-org-health
+                    bridge-ready={bridgeReady}
+                    is-active-tab={isTabHealth}
+                    read-only-mode={isSafeMode}
+                    is-production={isProductionOrg}
+                    rest-request-fn={boundRestRequest}
+                    confirm-write-fn={boundConfirmWrite}
+                    oninspectrecord={handleInspectRecordEvent}
+                    onopenquery={handleOpenQueryEvent}
+                    onhealthstatuschange={handleOrgHealthStatusChange}
+                ></c-sf-org-health>
+            </div>
+        </template>
+
+        <!-- Access Denied Gate -->
+        <template lwc:else>
+            <div class="devtools-body">
+                <div class="panel-card empty-state">
+                    <lightning-icon icon-name="utility:lock" size="large" variant="error"></lightning-icon>
+                    <h2 class="slds-text-heading_medium slds-m-top_small">Developer Tools Access Restricted</h2>
+                    <p class="slds-m-top_x-small">Access requires the <strong>OrgCockpit</strong> permission set.</p>
+                </div>
+            </div>
+        </template>
+    </div>
+</template>

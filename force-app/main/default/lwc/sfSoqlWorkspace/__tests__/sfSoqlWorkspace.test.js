@@ -1,0 +1,169 @@
+import { createElement } from 'lwc';
+import SfSoqlWorkspace from 'c/sfSoqlWorkspace';
+
+async function flushPromises(ticks = 6) {
+    for (let i = 0; i < ticks; i++) {
+        // eslint-disable-next-line no-await-in-loop
+        await Promise.resolve();
+    }
+}
+
+describe('c-sf-soql-workspace', () => {
+    afterEach(() => {
+        window.localStorage.clear();
+        while (document.body.firstChild) {
+            document.body.removeChild(document.body.firstChild);
+        }
+    });
+
+    it('executes queries, renders results, supports openQuery, and gates delete via confirmWriteFn', async () => {
+        const restRequestFn = jest.fn(async (path, method = 'GET') => {
+            if (method === 'DELETE') return { body: null };
+            return {
+                durationMs: 25,
+                body: {
+                    totalSize: 1,
+                    records: [
+                        {
+                            attributes: { type: 'Account' },
+                            Id: '0015g00000ABCDEAA5',
+                            Name: 'Acme Corp'
+                        }
+                    ]
+                }
+            };
+        });
+        const confirmWriteFn = jest.fn().mockResolvedValue(true);
+
+        const el = createElement('c-sf-soql-workspace', { is: SfSoqlWorkspace });
+        el.bridgeReady = true;
+        el.allObjectsList = [{ name: 'Account', label: 'Account', keyPrefix: '001' }];
+        el.restRequestFn = restRequestFn;
+        el.getObjectDescribeFn = jest.fn().mockResolvedValue({
+            name: 'Account',
+            fields: [
+                { name: 'Id', label: 'Id', type: 'id' },
+                { name: 'Name', label: 'Name', type: 'string' }
+            ]
+        });
+        el.confirmWriteFn = confirmWriteFn;
+        document.body.appendChild(el);
+        await flushPromises();
+
+        el.openQuery('SELECT Id, Name FROM Account LIMIT 5', { autoExecute: true });
+        await flushPromises();
+
+        expect(el.shadowRoot.textContent).toContain('Acme Corp');
+
+        const delBtn = el.shadowRoot.querySelector('button.icon-btn.danger');
+        expect(delBtn).not.toBeNull();
+        delBtn.click();
+        await flushPromises();
+
+        expect(confirmWriteFn).toHaveBeenCalledWith({
+            operationType: 'row_delete',
+            objectName: 'Account',
+            recordCount: 1,
+            recordId: '0015g00000ABCDEAA5'
+        });
+        expect(restRequestFn).toHaveBeenCalledWith('/sobjects/Account/0015g00000ABCDEAA5', 'DELETE');
+    });
+
+    it('locks grid inline editing and row deletion in readOnlyMode', async () => {
+        const el = createElement('c-sf-soql-workspace', { is: SfSoqlWorkspace });
+        el.bridgeReady = true;
+        el.readOnlyMode = true;
+        el.restRequestFn = jest.fn().mockResolvedValue({
+            durationMs: 10,
+            body: {
+                totalSize: 1,
+                records: [{ attributes: { type: 'Account' }, Id: '0015g00000ABCDEAA5', Name: 'Acme Corp' }]
+            }
+        });
+        document.body.appendChild(el);
+        await flushPromises();
+
+        el.openQuery('SELECT Id, Name FROM Account LIMIT 1', { autoExecute: true });
+        await flushPromises();
+
+        const editBtn = Array.from(el.shadowRoot.querySelectorAll('button.filter-chip')).find((b) =>
+            b.textContent.includes('Grid Inline Edit')
+        );
+        expect(editBtn.disabled).toBe(true);
+        expect(editBtn.textContent).toContain('Locked');
+
+        const delBtn = el.shadowRoot.querySelector('button.icon-btn.danger');
+        expect(delBtn.disabled).toBe(true);
+    });
+
+    it('batches multi-row inline grid edits via SObject Collections PATCH /composite/sobjects', async () => {
+        const restRequestFn = jest.fn(async (path, method = 'GET') => {
+            if (path === '/composite/sobjects' && method === 'PATCH') {
+                return {
+                    body: [
+                        { id: '0015g00000ABCDEAA5', success: true },
+                        { id: '0015g00000FGHIJAA5', success: true }
+                    ]
+                };
+            }
+            return {
+                durationMs: 12,
+                body: {
+                    totalSize: 2,
+                    records: [
+                        { attributes: { type: 'Account' }, Id: '0015g00000ABCDEAA5', Name: 'Acme One' },
+                        { attributes: { type: 'Account' }, Id: '0015g00000FGHIJAA5', Name: 'Acme Two' }
+                    ]
+                }
+            };
+        });
+
+        const el = createElement('c-sf-soql-workspace', { is: SfSoqlWorkspace });
+        el.bridgeReady = true;
+        el.restRequestFn = restRequestFn;
+        el.getObjectDescribeFn = jest.fn().mockResolvedValue({
+            name: 'Account',
+            fields: [
+                { name: 'Id', label: 'Id', type: 'id' },
+                { name: 'Name', label: 'Name', type: 'string' }
+            ]
+        });
+        document.body.appendChild(el);
+        await flushPromises();
+
+        el.openQuery('SELECT Id, Name FROM Account LIMIT 2', { autoExecute: true });
+        await flushPromises();
+
+        const editBtn = Array.from(el.shadowRoot.querySelectorAll('button.filter-chip')).find((b) =>
+            b.textContent.includes('Grid Inline Edit')
+        );
+        editBtn.click();
+        await flushPromises();
+
+        const cellInputs = el.shadowRoot.querySelectorAll('input.inline-input[data-col="Name"]');
+        expect(cellInputs).toHaveLength(2);
+        cellInputs[0].value = 'Acme One Updated';
+        cellInputs[0].dispatchEvent(new CustomEvent('input'));
+        cellInputs[1].value = 'Acme Two Updated';
+        cellInputs[1].dispatchEvent(new CustomEvent('input'));
+        await flushPromises();
+
+        const saveBtn = Array.from(el.shadowRoot.querySelectorAll('lightning-button')).find((b) =>
+            String(b.label || '').includes('Save')
+        );
+        saveBtn.click();
+        await flushPromises(10);
+
+        const batchCall = restRequestFn.mock.calls.find(
+            ([path, method]) => path === '/composite/sobjects' && method === 'PATCH'
+        );
+        expect(batchCall).toBeDefined();
+        expect(batchCall[2]).toEqual({
+            allOrNone: false,
+            records: [
+                { attributes: { type: 'Account' }, Id: '0015g00000ABCDEAA5', Name: 'Acme One Updated' },
+                { attributes: { type: 'Account' }, Id: '0015g00000FGHIJAA5', Name: 'Acme Two Updated' }
+            ]
+        });
+    });
+});

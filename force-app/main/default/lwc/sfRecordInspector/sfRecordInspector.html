@@ -1,0 +1,309 @@
+<template>
+    <div class="devtools-body">
+        <div class="panel-card">
+            <div class="toolbar-row">
+                <div class="toolbar-group">
+                    <lightning-input
+                        type="text"
+                        label="Record ID (15 or 18 chars)"
+                        variant="label-hidden"
+                        placeholder="Enter Record ID (e.g. 001..., 006..., a0B...)"
+                        value={inspectRecordIdInput}
+                        onchange={handleRecordIdInputChange}
+                        style="width: 280px"
+                    >
+                    </lightning-input>
+                    <lightning-button
+                        label="Inspect All Fields"
+                        variant="brand"
+                        icon-name="utility:preview"
+                        onclick={handleInspectRecordClick}
+                        disabled={isInspectingRecord}
+                    >
+                    </lightning-button>
+                    <template lwc:if={inspectedRecordId}>
+                        <lightning-button
+                            label="Open Standard Page"
+                            icon-name="utility:new_window"
+                            onclick={handleOpenStandardRecord}
+                        >
+                        </lightning-button>
+                        <lightning-button
+                            label="Refresh"
+                            icon-name="utility:refresh"
+                            onclick={handleInspectRecordClick}
+                        >
+                        </lightning-button>
+                    </template>
+                </div>
+
+                <!-- Quick Record Finder by Object + Name -->
+                <div class="toolbar-group">
+                    <lightning-input
+                        type="text"
+                        variant="label-hidden"
+                        placeholder="Object API Name (e.g. Account)"
+                        value={recordFinderObject}
+                        onchange={handleRecordFinderObjectChange}
+                        style="width: 170px"
+                    >
+                    </lightning-input>
+                    <lightning-input
+                        type="search"
+                        variant="label-hidden"
+                        placeholder="Find record by Name..."
+                        value={recordFinderTerm}
+                        onchange={handleRecordFinderTermChange}
+                        style="width: 210px"
+                    >
+                    </lightning-input>
+                    <lightning-button label="Find" icon-name="utility:search" onclick={handleFindRecords}>
+                    </lightning-button>
+                </div>
+            </div>
+
+            <template lwc:if={hasRecordFinderResults}>
+                <div class="slds-m-top_small field-chip-cloud">
+                    <template for:each={recordFinderResults} for:item="rec">
+                        <button key={rec.Id} class="field-chip" data-id={rec.Id} onclick={handleSelectFoundRecord}>
+                            <strong>{rec.displayLabel}</strong> ({rec.Id})
+                        </button>
+                    </template>
+                </div>
+            </template>
+        </div>
+
+        <template lwc:if={showSafeModeEditWarning}>
+            <div class="warn-banner">
+                Read-Only Safe Mode is active. Inline editing and record saves are locked until you unlock Safe Mode in
+                the header.
+            </div>
+        </template>
+
+        <template lwc:if={recordInspectError}>
+            <div class="error-banner">{recordInspectError}</div>
+        </template>
+
+        <template lwc:if={isInspectingRecord}>
+            <div class="panel-card empty-state">
+                <lightning-spinner alternative-text="Loading all fields..." size="medium"></lightning-spinner>
+                <p class="slds-m-top_small">Loading all fields &amp; metadata via LWC Wire + REST Describe...</p>
+            </div>
+        </template>
+
+        <template lwc:if={hasInspectedRecord}>
+            <div class="panel-card">
+                <div class="toolbar-row slds-m-bottom_small">
+                    <div class="toolbar-group">
+                        <span class="type-badge">{inspectedObjectName}</span>
+                        <strong>{inspectedObjectLabel}</strong>
+                        <span class="mono">ID: {inspectedRecordId}</span>
+                        <span class="slds-text-color_weak">
+                            ({filteredRecordFields.length} of {allRecordFields.length} fields shown)
+                        </span>
+                    </div>
+                    <div class="toolbar-group">
+                        <lightning-button
+                            label="Query This Record in Data Export"
+                            icon-name="utility:database"
+                            onclick={handleJumpToSoqlForInspected}
+                        >
+                        </lightning-button>
+                        <lightning-button
+                            label="Export JSON"
+                            icon-name="utility:download"
+                            onclick={handleExportRecordJson}
+                        >
+                        </lightning-button>
+                        <lightning-button label="Export CSV" icon-name="utility:spread" onclick={handleExportRecordCsv}>
+                        </lightning-button>
+                    </div>
+                </div>
+
+                <div class="toolbar-row">
+                    <div class="toolbar-group">
+                        <lightning-input
+                            type="search"
+                            variant="label-hidden"
+                            placeholder="Filter by Field Label, API Name, Value, or Data Type..."
+                            value={recordFieldSearch}
+                            onchange={handleRecordFieldSearchChange}
+                            style="width: 340px"
+                        >
+                        </lightning-input>
+                        <button class={chipHideNullsClass} onclick={handleToggleHideNulls}>Hide Null / Blank</button>
+                        <button class={chipCustomOnlyClass} onclick={handleToggleCustomOnly}>Custom Only (__c)</button>
+                        <button class={chipFormulaOnlyClass} onclick={handleToggleFormulaOnly}>Formulas Only</button>
+                        <button class={chipEditableOnlyClass} onclick={handleToggleEditableOnly}>Editable Only</button>
+                        <button
+                            class={chipInlineEditModeClass}
+                            onclick={handleToggleInlineEditMode}
+                            disabled={readOnlyMode}
+                            title="Toggle inline field editing"
+                        >
+                            <lightning-icon icon-name="utility:edit" size="xx-small"></lightning-icon>
+                            &nbsp;{inlineEditModeLabel}
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <div class="panel-card" style="padding: 0">
+                <div class="table-scroll-container">
+                    <table class="dev-table">
+                        <thead>
+                            <tr>
+                                <th style="width: 22%">Field Label</th>
+                                <th style="width: 22%">API Name</th>
+                                <th style="width: 12%">Data Type</th>
+                                <th style="width: 34%">Current Value / Inline Edit</th>
+                                <th style="width: 10%">Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <template for:each={filteredRecordFields} for:item="fld">
+                                <tr key={fld.apiName} class={fld.rowClass}>
+                                    <td title={fld.helpText}>
+                                        <strong>{fld.label}</strong>
+                                        <template lwc:if={fld.helpText}>
+                                            <div class="slds-text-color_weak" style="font-size: 0.7rem">
+                                                {fld.helpText}
+                                            </div>
+                                        </template>
+                                    </td>
+                                    <td class="api-name-cell">{fld.apiName}</td>
+                                    <td><span class={fld.badgeClass}>{fld.typeLabel}</span></td>
+                                    <td>
+                                        <template lwc:if={fld.showInlineInput}>
+                                            <template lwc:if={fld.isBoolean}>
+                                                <input
+                                                    type="checkbox"
+                                                    checked={fld.draftBoolValue}
+                                                    data-field={fld.apiName}
+                                                    onchange={handleFieldDraftCheckboxChange}
+                                                />
+                                            </template>
+                                            <template lwc:elseif={fld.hasPicklist}>
+                                                <select
+                                                    class="inline-input"
+                                                    data-field={fld.apiName}
+                                                    onchange={handleFieldDraftInputChange}
+                                                >
+                                                    <option value="">-- None --</option>
+                                                    <template for:each={fld.picklistOptions} for:item="opt">
+                                                        <option
+                                                            key={opt.value}
+                                                            value={opt.value}
+                                                            selected={opt.selected}
+                                                        >
+                                                            {opt.label} ({opt.value})
+                                                        </option>
+                                                    </template>
+                                                </select>
+                                            </template>
+                                            <template lwc:else>
+                                                <input
+                                                    type="text"
+                                                    class="inline-input"
+                                                    value={fld.draftValue}
+                                                    data-field={fld.apiName}
+                                                    oninput={handleFieldDraftInputChange}
+                                                />
+                                            </template>
+                                        </template>
+                                        <template lwc:else>
+                                            <template lwc:if={fld.isReferenceValue}>
+                                                <button
+                                                    class="id-link"
+                                                    data-id={fld.rawValue}
+                                                    onclick={handleInspectRelatedId}
+                                                    title="Click to inspect this related record"
+                                                >
+                                                    {fld.formattedValue}
+                                                </button>
+                                                <template lwc:if={fld.relationshipDisplay}>
+                                                    <span class="slds-m-left_x-small slds-text-color_weak">
+                                                        ({fld.relationshipDisplay})
+                                                    </span>
+                                                </template>
+                                            </template>
+                                            <template lwc:else>
+                                                <span class="mono">{fld.formattedValue}</span>
+                                            </template>
+                                            <template lwc:if={fld.formula}>
+                                                <div
+                                                    class="slds-text-color_weak mono"
+                                                    style="font-size: 0.68rem; margin-top: 2px"
+                                                >
+                                                    fx: {fld.formula}
+                                                </div>
+                                            </template>
+                                        </template>
+                                    </td>
+                                    <td>
+                                        <div class="toolbar-group">
+                                            <button
+                                                class="icon-btn"
+                                                data-copy={fld.apiName}
+                                                onclick={handleCopyText}
+                                                title="Copy Field API Name"
+                                            >
+                                                API
+                                            </button>
+                                            <button
+                                                class="icon-btn"
+                                                data-copy={fld.formattedValue}
+                                                onclick={handleCopyText}
+                                                title="Copy Field Value"
+                                            >
+                                                Val
+                                            </button>
+                                        </div>
+                                    </td>
+                                </tr>
+                            </template>
+                        </tbody>
+                    </table>
+                </div>
+
+                <template lwc:if={hasDirtyRecordEdits}>
+                    <div class="sticky-save-bar">
+                        <div>
+                            <strong>{dirtyFieldCount} field(s) modified</strong> — Ready to save via REST PATCH / UI
+                            API.
+                        </div>
+                        <div class="toolbar-group">
+                            <lightning-button
+                                label="Discard Changes"
+                                onclick={handleDiscardInlineEdits}
+                            ></lightning-button>
+                            <lightning-button
+                                label="Save Changes"
+                                variant="brand"
+                                icon-name="utility:save"
+                                onclick={handleSaveInlineEdits}
+                                disabled={isSaveRecordDisabled}
+                            >
+                            </lightning-button>
+                        </div>
+                    </div>
+                </template>
+            </div>
+        </template>
+
+        <template lwc:else>
+            <template lwc:if={showRecordEmptyState}>
+                <div class="panel-card empty-state">
+                    <lightning-icon icon-name="utility:record_lookup" size="large"></lightning-icon>
+                    <h3 class="slds-text-heading_small slds-m-top_small">
+                        Inspect All Fields on Any Salesforce Record
+                    </h3>
+                    <p class="slds-m-top_xx-small">
+                        Paste any 15 or 18-character Record ID above, or search by Object + Name to view and inline-edit
+                        every field.
+                    </p>
+                </div>
+            </template>
+        </template>
+    </div>
+</template>
