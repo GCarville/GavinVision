@@ -1758,4 +1758,45 @@ describe('c-org-cockpit-console (authorized)', () => {
         expect(shell.classList.contains('theme-dark')).toBe(false);
         expect(window.localStorage.getItem(THEME_PREF_KEY)).toBe('light');
     });
+
+    it('connects cleanly when LWS blocks window storage event listener and syncs theme on focus', async () => {
+        const originalAddEventListener = window.addEventListener;
+        const originalRemoveEventListener = window.removeEventListener;
+        const addSpy = jest.spyOn(window, 'addEventListener').mockImplementation((type, listener, options) => {
+            if (type === 'storage') {
+                throw new Error("Lightning Web Security: Cannot add 'storage' event listener to Window object.");
+            }
+            return originalAddEventListener.call(window, type, listener, options);
+        });
+        const removeSpy = jest.spyOn(window, 'removeEventListener').mockImplementation((type, listener, options) => {
+            return originalRemoveEventListener.call(window, type, listener, options);
+        });
+
+        try {
+            const element = createElement('c-org-cockpit-console', {
+                is: OrgCockpitConsole
+            });
+            document.body.appendChild(element);
+            await flushPromises();
+
+            const shell = element.shadowRoot.querySelector('.devtools-shell');
+            expect(shell).not.toBeNull();
+            expect(shell.classList.contains('theme-dark')).toBe(false);
+
+            // Under LWS, theme sync still updates when the window regains focus
+            window.localStorage.setItem(THEME_PREF_KEY, 'dark');
+            window.dispatchEvent(new CustomEvent('focus'));
+            await flushPromises();
+            expect(shell.classList.contains('theme-dark')).toBe(true);
+
+            // Disconnecting should not attempt to remove an unregistered 'storage' listener
+            document.body.removeChild(element);
+            await flushPromises();
+            const removedStorageCalls = removeSpy.mock.calls.filter(([type]) => type === 'storage');
+            expect(removedStorageCalls).toHaveLength(0);
+        } finally {
+            addSpy.mockRestore();
+            removeSpy.mockRestore();
+        }
+    });
 });

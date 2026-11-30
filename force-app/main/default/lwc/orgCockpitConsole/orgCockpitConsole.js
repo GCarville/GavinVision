@@ -301,15 +301,26 @@ export default class OrgCockpitConsole extends NavigationMixin(LightningElement)
         window.addEventListener('message', this._boundMessageHandler);
         this._boundKeyDownHandler = this.handleGlobalKeyDown.bind(this);
         window.addEventListener('keydown', this._boundKeyDownHandler);
-        this._boundStorageHandler = this.handleWindowStorage.bind(this);
-        window.addEventListener('storage', this._boundStorageHandler);
+        try {
+            this._boundStorageHandler = this.handleWindowStorage.bind(this);
+            window.addEventListener('storage', this._boundStorageHandler);
+        } catch {
+            // Lightning Web Security (LWS) forbids 'storage' listeners on window;
+            // cross-window sync still works via VF bridge relay, BroadcastChannel, and focus sync.
+            this._boundStorageHandler = null;
+        }
         this._boundFocusHandler = this.handleWindowFocus.bind(this);
         window.addEventListener('focus', this._boundFocusHandler);
         try {
             if (typeof window !== 'undefined' && typeof window.BroadcastChannel === 'function') {
                 this._liveRecordChannel = new window.BroadcastChannel('orgcockpit_live_record_v1');
                 this._liveRecordChannel.onmessage = (evt) => {
-                    this.handleIncomingLiveRecord(evt && evt.data);
+                    const data = evt && evt.data;
+                    if (data && data.type === 'THEME_SYNC') {
+                        this.theme = data.theme === 'dark' ? 'dark' : 'light';
+                        return;
+                    }
+                    this.handleIncomingLiveRecord(data);
                 };
             }
         } catch {
@@ -349,7 +360,11 @@ export default class OrgCockpitConsole extends NavigationMixin(LightningElement)
             this._boundKeyDownHandler = null;
         }
         if (this._boundStorageHandler) {
-            window.removeEventListener('storage', this._boundStorageHandler);
+            try {
+                window.removeEventListener('storage', this._boundStorageHandler);
+            } catch {
+                // Ignore storage listener removal restrictions under LWS
+            }
             this._boundStorageHandler = null;
         }
         if (this._boundFocusHandler) {
@@ -604,6 +619,13 @@ export default class OrgCockpitConsole extends NavigationMixin(LightningElement)
         const next = this.isDarkMode ? 'light' : 'dark';
         this.theme = next;
         writeThemePref(next);
+        if (this._liveRecordChannel) {
+            try {
+                this._liveRecordChannel.postMessage({ type: 'THEME_SYNC', theme: next });
+            } catch {
+                // Ignore BroadcastChannel send errors
+            }
+        }
     }
 
     get hasDevToolsAccess() {
@@ -1479,7 +1501,11 @@ export default class OrgCockpitConsole extends NavigationMixin(LightningElement)
 
     handleWindowStorage(event) {
         if (!this.hasDevToolsAccess) return;
-        if (event && event.key === THEME_PREF_KEY) {
+        if (
+            event &&
+            typeof event.key === 'string' &&
+            (event.key === THEME_PREF_KEY || event.key.endsWith(THEME_PREF_KEY))
+        ) {
             this.theme = event.newValue === 'dark' ? 'dark' : 'light';
             return;
         }
@@ -1495,7 +1521,9 @@ export default class OrgCockpitConsole extends NavigationMixin(LightningElement)
     }
 
     handleWindowFocus() {
-        if (!this.hasDevToolsAccess || this.isInUtilityBar || !this.followActiveRecord) return;
+        if (!this.hasDevToolsAccess) return;
+        this.theme = readThemePref();
+        if (this.isInUtilityBar || !this.followActiveRecord) return;
         this.syncLatestActiveRecord();
     }
 
