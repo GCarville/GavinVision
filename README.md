@@ -1,6 +1,7 @@
 # OrgCockpit
 
 [![CI](https://github.com/smn2gnt/OrgCockpit/actions/workflows/ci.yml/badge.svg)](https://github.com/smn2gnt/OrgCockpit/actions/workflows/ci.yml)
+[![Website](https://img.shields.io/badge/Website-orgcockpit.com-0176d3.svg)](https://orgcockpit.com)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 
@@ -9,6 +10,14 @@
 Inspect all fields on any record, run SOQL/SOSL queries with context-aware autocomplete and inline grid editing, import data via REST Collections or Bulk API 2.0, explore object metadata, analyze Apex debug logs with a replay debugger, stream Platform Events & CDC, monitor org limits & async jobs, manage user permissions and `LoginAs`, and search across records and commands with Dark & Light themes — directly inside any Salesforce org without browser extensions or external servers.
 
 ![OrgCockpit workspace in Dark Mode showing the SOQL / SOSL query editor with context-aware autocomplete and results grid](docs/images/orgcockpit-soql.jpg)
+
+### Walkthrough Video (1:47 HD)
+
+[![Watch Walkthrough Video (1:47 HD)](https://img.shields.io/badge/▶_Watch_Walkthrough_Video-1:47_HD-2563eb?style=for-the-badge)](https://orgcockpit.com/#walkthrough)
+[![Try Interactive Preview](https://img.shields.io/badge/Try_Interactive_Preview-orgcockpit.com-0f172a?style=for-the-badge)](https://orgcockpit.com/#preview)
+
+- **Stream in Browser (1080p HD):** [Watch Walkthrough on OrgCockpit.com](https://orgcockpit.com/#walkthrough)
+- **Repository MP4 File:** [docs/videos/orgcockpit-walkthrough-hd.mp4](docs/videos/orgcockpit-walkthrough-hd.mp4)
 
 ---
 
